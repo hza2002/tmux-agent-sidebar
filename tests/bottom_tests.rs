@@ -1508,14 +1508,14 @@ fn snapshot_git_staged_unstaged_untracked_ui() {
             name: "app.rs".into(),
             additions: 10,
             deletions: 2,
-            path: String::new(),
+            path: "src/app.rs".into(),
         },
         tmux_agent_sidebar::git::GitFileEntry {
             status: 'A',
             name: "new.rs".into(),
             additions: 2,
             deletions: 0,
-            path: String::new(),
+            path: "src/new.rs".into(),
         },
     ];
     state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
@@ -1523,7 +1523,7 @@ fn snapshot_git_staged_unstaged_untracked_ui() {
         name: "config.toml".into(),
         additions: 0,
         deletions: 1,
-        path: String::new(),
+        path: "config.toml".into(),
     }];
     state.git.untracked_files = vec!["debug.log".into()];
 

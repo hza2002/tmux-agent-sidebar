@@ -22,13 +22,12 @@ pub fn get_pane_path(pane_id: &str) -> Option<String> {
     Some(display_message(pane_id, "#{pane_current_path}")).filter(|s| !s.is_empty())
 }
 
-/// Query tmux for all panes in the active window, returning (pane_id, pane_active, path).
-/// This queries tmux directly and is NOT filtered by agent type, so it includes
-/// all panes (shell, editor, etc.) — not just agent panes.
-pub fn query_active_window_panes() -> Vec<(String, bool, String)> {
-    // List panes in the current (active) window across all sessions
+/// Query all panes in the window containing the target pane.
+fn query_window_panes(target_pane: &str) -> Vec<(String, bool, String)> {
     let output = match run_tmux(&[
         "list-panes",
+        "-t",
+        target_pane,
         "-F",
         "#{pane_id}|#{pane_active}|#{pane_current_path}",
     ]) {
@@ -47,11 +46,13 @@ pub fn query_active_window_panes() -> Vec<(String, bool, String)> {
         .collect()
 }
 
-/// Find the focused (non-sidebar) pane ID and path by querying tmux directly.
-/// Returns all panes regardless of agent type, so activity/git info can be shown
-/// even for non-agent panes.
+/// Find the active non-sidebar pane in the sidebar's window.
+/// Includes shells and editors so activity and Git info can follow them.
 pub fn find_active_pane(sidebar_pane: &str) -> Option<(String, String)> {
-    pick_active_pane(sidebar_pane, &query_active_window_panes())
+    if sidebar_pane.is_empty() {
+        return None;
+    }
+    pick_active_pane(sidebar_pane, &query_window_panes(sidebar_pane))
 }
 
 /// Pure logic: pick the active non-sidebar pane from a list.

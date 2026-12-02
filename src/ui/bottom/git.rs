@@ -249,7 +249,7 @@ mod tests {
             name: name.into(),
             additions,
             deletions,
-            path: String::new(),
+            path: name.into(),
         }
     }
 

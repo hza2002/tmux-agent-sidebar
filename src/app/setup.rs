@@ -12,19 +12,16 @@ use crate::ui;
 /// the first refresh pass.
 pub(super) fn init_state(tmux_pane: String) -> AppState {
     let mut state = AppState::new(tmux_pane);
-    state.theme = ui::colors::ColorTheme::from_tmux();
-    state.icons = ui::icons::StatusIcons::from_tmux();
-    state.bottom_panel_height = ui::bottom_panel_height_from_tmux();
-    state.pet_enabled = ui::pet_enabled_from_tmux();
-    state.quota_enabled = ui::quota_enabled_from_tmux();
-    state.quota.kimi_enabled = ui::quota_kimi_enabled_from_tmux();
-    state.band_enabled = ui::band_enabled_from_tmux();
-    state.notices.hook_check_agents =
-        crate::state::hook_check_agents_from_options(&crate::tmux::get_all_global_options());
-    state.global.load_from_tmux();
-    state.refresh();
-
-    super::render::refresh_git_for_focused_pane(&mut state);
+    let options = crate::tmux::get_all_global_options();
+    state.theme = ui::colors::ColorTheme::from_options(&options);
+    state.icons = ui::icons::StatusIcons::from_options(&options);
+    state.bottom_panel_height = ui::bottom_panel_height_from_options(&options);
+    state.pet_enabled = ui::pet_enabled_from_options(&options);
+    state.quota_enabled = ui::quota_enabled_from_options(&options);
+    state.quota.kimi_enabled = ui::quota_kimi_enabled_from_options(&options);
+    state.band_enabled = ui::band_enabled_from_options(&options);
+    state.notices.hook_check_agents = crate::state::hook_check_agents_from_options(&options);
+    state.global.apply_all(&options);
 
     // Resolve the installed Claude Code plugin status only when Claude
     // hook checks are enabled. Restart the sidebar after changing this
@@ -37,11 +34,6 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
         .any(|agent| agent == crate::tmux::CLAUDE_AGENT);
     if check_claude {
         state.notices.claude_plugin_status = plugin_state::installed_plugin_status();
-    }
-    // Likewise resolve whether the user still has legacy
-    // tmux-agent-sidebar/hook.sh entries in ~/.claude/settings.json so
-    // the notices popup can warn about duplicate hook execution.
-    if check_claude {
         state.notices.claude_settings_has_residual_hooks =
             plugin_state::claude_settings_has_residual_hooks();
     }
@@ -53,9 +45,16 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
     // Populate session names synchronously before the first draw so
     // native titles show up without waiting for the first
     // background scan tick.
-    state.sessions.names = session::scan_session_names();
-    state.sessions.dirty = true;
+    state.apply_session_names(session::scan_session_names());
     state.refresh();
+    let can_show_git = if state.bottom_panel_height > 0 {
+        state.bottom_tab == crate::state::BottomTab::GitStatus
+    } else {
+        state.band_enabled
+    };
+    if can_show_git && let Some(path) = &state.focus_state.focused_pane_path {
+        state.apply_git_data(crate::git::fetch_git_data(path));
+    }
 
     state
 }

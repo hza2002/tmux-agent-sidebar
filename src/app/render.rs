@@ -4,9 +4,7 @@ use crossterm::{cursor::MoveTo, execute};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::clipboard;
-use crate::git::{self, GitData};
 use crate::state::{AppState, HyperlinkOverlay};
-use crate::tmux;
 use crate::ui;
 
 // A shrink followed by a grow can leave the backend at its original size while
@@ -52,32 +50,6 @@ pub(super) fn render_frame(
     }
 
     Ok(())
-}
-
-pub(super) fn refresh_git_for_focused_pane(state: &mut AppState) {
-    refresh_git_for_focused_pane_with(
-        state.focus_state.focused_pane_id.clone(),
-        tmux::get_pane_path,
-        git::fetch_git_data,
-        |data| state.apply_git_data(data),
-    );
-}
-
-pub(super) fn refresh_git_for_focused_pane_with<FGetPath, FFetchGit, FApply>(
-    focused_pane_id: Option<String>,
-    get_pane_path: FGetPath,
-    mut fetch_git_data: FFetchGit,
-    mut apply_git_data: FApply,
-) where
-    FGetPath: Fn(&str) -> Option<String>,
-    FFetchGit: FnMut(&str) -> GitData,
-    FApply: FnMut(GitData),
-{
-    if let Some(pane_id) = focused_pane_id
-        && let Some(path) = get_pane_path(&pane_id)
-    {
-        apply_git_data(fetch_git_data(&path));
-    }
 }
 
 /// Write OSC 8 hyperlink escape sequences over already-rendered PR text.
@@ -139,49 +111,5 @@ mod tests {
             KeyCode::Char('l'),
             KeyModifiers::NONE,
         ))));
-    }
-
-    #[test]
-    fn test_refresh_git_for_focused_pane_with_fetches_and_applies_git_data() {
-        let mut fetched_path = None;
-        let mut applied = None;
-
-        refresh_git_for_focused_pane_with(
-            Some("%1".into()),
-            |pane_id| {
-                assert_eq!(pane_id, "%1");
-                Some("/tmp/project".into())
-            },
-            |path| {
-                fetched_path = Some(path.to_string());
-                GitData {
-                    branch: "main".into(),
-                    ..GitData::default()
-                }
-            },
-            |data| applied = Some(data),
-        );
-
-        assert_eq!(fetched_path.as_deref(), Some("/tmp/project"));
-        assert_eq!(applied.map(|data| data.branch), Some("main".into()));
-    }
-
-    #[test]
-    fn test_refresh_git_for_focused_pane_with_skips_when_no_path() {
-        let mut fetch_called = false;
-        let mut applied = false;
-
-        refresh_git_for_focused_pane_with(
-            Some("%1".into()),
-            |_pane_id| None,
-            |_path| {
-                fetch_called = true;
-                GitData::default()
-            },
-            |_data| applied = true,
-        );
-
-        assert!(!fetch_called);
-        assert!(!applied);
     }
 }

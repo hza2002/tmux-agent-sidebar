@@ -18,6 +18,7 @@ pub struct FocusState {
     pub pending_g: Option<(Instant, Focus)>,
     pub focus: Focus,
     pub focused_pane_id: Option<String>,
+    pub(crate) focused_pane_path: Option<String>,
     pub prev_focused_pane_id: Option<String>,
 }
 
@@ -28,6 +29,7 @@ impl FocusState {
             pending_g: None,
             focus: Focus::Panes,
             focused_pane_id: None,
+            focused_pane_path: None,
             prev_focused_pane_id: None,
         }
     }
@@ -65,8 +67,9 @@ impl AppState {
         // be displayed even when the focused pane has no agent running.
         // When the sidebar has focus, find_active_pane returns None — preserve
         // the previously focused pane so bottom panel data stays stable.
-        if let Some((id, _)) = tmux::find_active_pane(&self.tmux_pane) {
+        if let Some((id, path)) = tmux::find_active_pane(&self.tmux_pane) {
             self.focus_state.focused_pane_id = Some(id);
+            self.focus_state.focused_pane_path = Some(path);
         }
     }
 

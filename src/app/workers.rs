@@ -1,37 +1,30 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use crate::git::{self, GitData};
 use crate::session;
 use crate::state::{AppState, BottomTab};
-use crate::tmux;
 
-/// Channels and shared flags produced by [`spawn`] that the main event loop
-/// drains every tick.
+/// Channels between the main event loop and its background workers.
 pub(super) struct Workers {
-    pub git_rx: Receiver<GitData>,
+    pub git_rx: Receiver<(String, GitData)>,
+    pub git_target_tx: Sender<Option<String>>,
     pub session_rx: Receiver<HashMap<String, String>>,
     pub quota_rx: Receiver<crate::quota::QuotaFetchResult>,
     pub usage_rx: Receiver<crate::usage::Update>,
-    pub git_tab_active: Arc<AtomicBool>,
 }
 
 /// Spawn the background threads (git polling and session-name polling) that
 /// feed the event loop.
 pub(super) fn spawn(state: &AppState) -> Workers {
-    let (git_tx, git_rx) = mpsc::channel::<GitData>();
+    let (git_tx, git_rx) = mpsc::channel();
+    let (git_target_tx, git_target_rx) = mpsc::channel();
     let (session_tx, session_rx) = mpsc::channel::<HashMap<String, String>>();
     let (quota_tx, quota_rx) = mpsc::channel::<crate::quota::QuotaFetchResult>();
     let (usage_tx, usage_rx) = mpsc::channel::<crate::usage::Update>();
-    let tmux_pane_clone = state.tmux_pane.clone();
-    let git_tab_active = Arc::new(AtomicBool::new(state.bottom_tab == BottomTab::GitStatus));
-    let git_tab_flag = Arc::clone(&git_tab_active);
-    std::thread::spawn(move || {
-        git_poll_loop(&tmux_pane_clone, &git_tx, &git_tab_flag);
-    });
+    std::thread::spawn(move || git_poll_loop(git_target_rx, git_tx));
     std::thread::spawn(move || {
         session_poll_loop(&session_tx);
     });
@@ -69,10 +62,10 @@ pub(super) fn spawn(state: &AppState) -> Workers {
 
     Workers {
         git_rx,
+        git_target_tx,
         session_rx,
         quota_rx,
         usage_rx,
-        git_tab_active,
     }
 }
 
@@ -89,38 +82,71 @@ pub(super) fn session_poll_loop(tx: &mpsc::Sender<HashMap<String, String>>) {
     }
 }
 
-/// Git data polling thread. Fetches git status every 2 seconds while the Git
-/// tab is active. Skips fetching when the tab is not visible. PR numbers go
-/// through an in-memory `(path, branch)`-keyed cache so `gh pr view` (the only
-/// hop that costs GitHub API quota) runs at most once per `PR_CACHE_TTL`
-/// instead of every tick.
-pub(super) fn git_poll_loop(tmux_pane: &str, git_tx: &mpsc::Sender<GitData>, active: &AtomicBool) {
-    let mut last_path: Option<String> = None;
+/// The bottom panel shows the selected tab. The band shows whatever blocks
+/// fit in the last rendered layout, independently of keyboard focus.
+pub(super) fn git_panel_visible(state: &AppState) -> bool {
+    if state.bottom_panel_height > 0 {
+        state.bottom_tab == BottomTab::GitStatus
+    } else {
+        state
+            .layout
+            .band_blocks
+            .iter()
+            .any(|(_, tab)| *tab == BottomTab::GitStatus)
+    }
+}
+
+/// Wait for a visible target, then refresh every two seconds or on a change.
+fn git_poll_loop(targets: Receiver<Option<String>>, results: Sender<(String, GitData)>) {
     let mut pr_cache = git::PrCache::new();
+    poll_git_targets(targets, |path| {
+        publish_git_data(
+            path,
+            git::fetch_git_data(path),
+            &mut pr_cache,
+            git::fetch_pr_number,
+            |data| results.send((path.to_owned(), data)).is_ok(),
+        )
+    });
+}
+
+fn publish_git_data(
+    path: &str,
+    mut data: GitData,
+    pr_cache: &mut git::PrCache,
+    fetch_pr: impl FnOnce(&str) -> Option<String>,
+    mut publish: impl FnMut(GitData) -> bool,
+) -> bool {
+    let mut sent_before_lookup = None;
+    data.pr_number = pr_cache.get_or_fetch(path, &data.branch, std::time::Instant::now(), |path| {
+        // A network lookup must not delay painting local Git status.
+        let sent = publish(data.clone());
+        sent_before_lookup = Some(sent);
+        sent.then(|| fetch_pr(path)).flatten()
+    });
+    match sent_before_lookup {
+        Some(false) => false,
+        Some(true) if data.pr_number.is_none() => true,
+        _ => publish(data),
+    }
+}
+
+fn poll_git_targets(targets: Receiver<Option<String>>, mut collect: impl FnMut(&str) -> bool) {
+    let mut target: Option<String> = None;
     loop {
-        // Fetch before sleeping: the Git tab (and the band hosting it when the
-        // bottom panel is hidden) must paint with the sidebar's first frame,
-        // not two seconds later.
-        if active.load(Ordering::Relaxed) {
-            // When the sidebar has focus, focused_pane_path returns None.
-            // Reuse the last known path so git data keeps updating.
-            if let Some(p) = tmux::focused_pane_path(tmux_pane) {
-                last_path = Some(p);
-            }
-            if let Some(ref path) = last_path {
-                let mut data = git::fetch_git_data(path);
-                data.pr_number = pr_cache.get_or_fetch(
-                    path,
-                    &data.branch,
-                    std::time::Instant::now(),
-                    git::fetch_pr_number,
-                );
-                if git_tx.send(data).is_err() {
-                    return;
-                }
-            }
+        let received = if target.is_some() {
+            targets.recv_timeout(Duration::from_secs(2))
+        } else {
+            targets.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match received {
+            Ok(next) => target = targets.try_iter().last().unwrap_or(next),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
-        std::thread::sleep(Duration::from_secs(2));
+        if target.as_deref().is_some_and(|path| !collect(path)) {
+            return;
+        }
     }
 }
 
@@ -129,81 +155,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_git_poll_skips_when_inactive() {
-        let active = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel::<GitData>();
-
-        let flag = Arc::clone(&active);
-        let handle = std::thread::spawn(move || {
-            // Simulate the poll loop check without actually sleeping 2s
-            for _ in 0..3 {
-                if !flag.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let _ = tx.send(GitData::default());
-            }
+    fn git_worker_coalesces_pending_targets_and_tags_results() {
+        let (target_tx, targets) = mpsc::channel();
+        let (results, result_rx) = mpsc::channel();
+        target_tx.send(Some("/prior".into())).unwrap();
+        target_tx.send(None).unwrap();
+        target_tx.send(Some("/current".into())).unwrap();
+        let worker = std::thread::spawn(move || {
+            poll_git_targets(targets, |path| {
+                let data = GitData {
+                    branch: path.into(),
+                    ..GitData::default()
+                };
+                results.send((path.to_owned(), data)).is_ok()
+            });
         });
-
-        handle.join().unwrap();
-        // No data should have been sent since active=false
-        assert!(
-            rx.try_recv().is_err(),
-            "should not poll when git tab is inactive"
-        );
+        let (path, data) = result_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(path, "/current");
+        assert_eq!(data.branch, "/current");
+        drop(target_tx);
+        worker.join().unwrap();
     }
 
     #[test]
-    fn test_git_poll_sends_when_active() {
-        let active = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = mpsc::channel::<GitData>();
+    fn git_worker_skips_a_target_hidden_before_collection() {
+        let (target_tx, targets) = mpsc::channel();
+        target_tx.send(Some("/prior".into())).unwrap();
+        target_tx.send(None).unwrap();
+        drop(target_tx);
 
-        let flag = Arc::clone(&active);
-        let handle = std::thread::spawn(move || {
-            // active=true, so it should send
-            if flag.load(Ordering::Relaxed) {
-                let _ = tx.send(GitData::default());
-            }
-        });
-
-        handle.join().unwrap();
-        assert!(rx.try_recv().is_ok(), "should poll when git tab is active");
+        poll_git_targets(targets, |_| panic!("Git panel is hidden"));
     }
 
     #[test]
-    fn test_git_poll_reacts_to_flag_change() {
-        let active = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel::<GitData>();
-
-        // Initially inactive
-        assert!(!active.load(Ordering::Relaxed));
-
-        // Switch to active
-        active.store(true, Ordering::Relaxed);
-
-        let flag = Arc::clone(&active);
-        let handle = std::thread::spawn(move || {
-            if flag.load(Ordering::Relaxed) {
-                let _ = tx.send(GitData::default());
-            }
+    fn local_git_status_is_published_while_pr_lookup_is_blocked() {
+        let (result_tx, results) = mpsc::channel();
+        let (release_lookup, lookup) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            publish_git_data(
+                "/repo",
+                GitData {
+                    branch: "feature".into(),
+                    ..GitData::default()
+                },
+                &mut git::PrCache::new(),
+                |_| {
+                    lookup.recv().unwrap();
+                    Some("12".into())
+                },
+                |data| result_tx.send(data).is_ok(),
+            )
         });
 
-        handle.join().unwrap();
-        assert!(
-            rx.try_recv().is_ok(),
-            "should poll after flag switches to active"
-        );
+        let local = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(local.branch, "feature");
+        assert_eq!(local.pr_number, None);
+        release_lookup.send(()).unwrap();
+        let complete = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(complete.pr_number.as_deref(), Some("12"));
+        assert!(worker.join().unwrap());
     }
 
     #[test]
-    fn test_git_poll_stops_on_sender_closed() {
-        let active = AtomicBool::new(true);
-        let (tx, rx) = mpsc::channel::<GitData>();
-        drop(rx); // Close receiver
+    fn git_polling_follows_the_rendered_band() {
+        let mut state = AppState::new("%1".into());
+        let block = ratatui::layout::Rect::new(0, 0, 40, 3);
+        state.bottom_panel_height = 0;
+        state.bottom_tab = BottomTab::Activity;
+        state.layout.band_blocks =
+            vec![(block, BottomTab::Activity), (block, BottomTab::GitStatus)];
+        assert!(git_panel_visible(&state));
 
-        let result = tx.send(GitData::default());
-        assert!(result.is_err(), "send should fail when receiver is dropped");
+        state.layout.band_blocks.pop();
+        state.bottom_tab = BottomTab::GitStatus;
+        assert!(!git_panel_visible(&state));
+    }
 
-        // Verify the flag check pattern used in git_poll_loop
-        assert!(active.load(Ordering::Relaxed));
+    #[test]
+    fn git_polling_follows_the_selected_bottom_tab() {
+        let mut state = AppState::new("%1".into());
+        state.bottom_panel_height = 5;
+        state.bottom_tab = BottomTab::Activity;
+        assert!(!git_panel_visible(&state));
+
+        state.bottom_tab = BottomTab::GitStatus;
+        assert!(git_panel_visible(&state));
     }
 }

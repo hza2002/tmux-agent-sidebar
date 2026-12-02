@@ -1,5 +1,4 @@
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -18,7 +17,6 @@ use crate::worktree::RemoveMode;
 pub(super) fn handle_event(
     ev: Event,
     state: &mut AppState,
-    git_tab_active: &AtomicBool,
     terminal: &Terminal<CrosstermBackend<io::Stdout>>,
 ) -> bool {
     if matches!(ev, Event::Mouse(_) | Event::FocusLost) {
@@ -34,18 +32,12 @@ pub(super) fn handle_event(
                     let bottom_start = term_height.saturating_sub(bottom_h);
                     // The tab band sits inside the agents panel, so it is
                     // tested before the agents-panel hit targets.
-                    if state.handle_band_click(mouse.row, mouse.column) {
-                        git_tab_active
-                            .store(state.bottom_tab == BottomTab::GitStatus, Ordering::Relaxed);
-                    } else if mouse.row < bottom_start {
-                        state.handle_mouse_click(mouse.row, mouse.column);
-                    } else if mouse.row == bottom_start {
-                        state.handle_bottom_tab_click(mouse.column);
-                        // Keep the worker flag aligned with mouse-driven tab changes.
-                        // Without this, clicking into Git Status leaves polling disabled
-                        // until the next refresh tick and the tab renders stale data.
-                        git_tab_active
-                            .store(state.bottom_tab == BottomTab::GitStatus, Ordering::Relaxed);
+                    if !state.handle_band_click(mouse.row, mouse.column) {
+                        if mouse.row < bottom_start {
+                            state.handle_mouse_click(mouse.row, mouse.column);
+                        } else if mouse.row == bottom_start {
+                            state.handle_bottom_tab_click(mouse.column);
+                        }
                     }
                 }
                 MouseEventKind::ScrollDown => {

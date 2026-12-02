@@ -5,9 +5,9 @@
 # diff-shortstat, PR number, and all three Staged/Unstaged/Untracked
 # sections), the focused pane's cwd is pointed at a purpose-built
 # throwaway repo:
-#   - feat/login-redirect is 2 commits ahead of origin
+#   - feat/login-redirect is 3 commits ahead of origin
 #   - origin/feat/login-redirect is 1 commit ahead of the merge base
-#   - three staged (A/M/D), three unstaged (M/M/D), three untracked
+#   - three staged, four unstaged, three untracked, and nine distinct paths
 #   - a stubbed `gh` on PATH that returns PR #42
 #
 # The repo lives under $TMUX_DIR and is wiped by cleanup.
@@ -20,8 +20,9 @@ EXTRA_ARGS=("$@")
 
 source "$(cd "$(dirname "$0")/../common" && pwd)/_lib.sh"
 
-export FOCUS=PANE_WAITING
-# Crop to the sidebar's bottom panel (same as activity-focus).
+export FOCUS=MAIN_PANE
+export BOTTOM_HEIGHT=19
+# Crop to the bottom panel, above the tmux status line.
 export CROP_ROWS=26:46
 export CROP_COLS=0:46
 
@@ -46,7 +47,7 @@ GC=(-c commit.gpgsign=false -c tag.gpgsign=false -c user.name=tas -c user.email=
     git "${GC[@]}" add README.md
     git "${GC[@]}" commit -q -m "add README"
 
-    # Feature branch: 2 commits ahead of origin.
+    # Feature branch.
     git "${GC[@]}" checkout -q -b feat/login-redirect
     mkdir -p src/auth src/middleware
     printf 'export function handleRedirect() {\n  return null\n}\n' > src/auth/redirect.ts
@@ -92,7 +93,9 @@ GC=(-c commit.gpgsign=false -c tag.gpgsign=false -c user.name=tas -c user.email=
     git "${GC[@]}" add src/auth/csp.ts
     git "${GC[@]}" rm -q src/auth/nonce.ts
 
-    # Unstaged: M × 2 + D × 1 (tracked file removed without staging).
+    # README.md appears in both groups but counts as one changed path.
+    printf '\nFollow-up notes.\n'                               >> README.md
+    # Two other edits and a tracked file removed without staging.
     printf '\n// TODO: preserve query string across the redirect\n' >> src/auth/redirect.ts
     printf '\n// TODO: reject expired nonces\n'                      >> src/auth/state.ts
     rm src/middleware/logout.ts
@@ -129,15 +132,10 @@ export PATH="$FAKE_BIN_DIR:$PATH"
 build_layout
 
 tmux set-environment -g PATH "$PATH"
-paint_stream "$MAIN_PANE" \
-    "$ROOT/fixtures/scenarios/hero/main-pane.stream"
-
-# Redirect the focused pane's repo lookup at the fake repo. The git
-# worker calls `display-message #{pane_current_path}` (src/tmux.rs
-# get_pane_path), so respawn the pane in the fake repo's dir to
-# update pane_current_path in place.
-tmux respawn-pane -k -t "$PANE_WAITING" -c "$FAKE_REPO" \
-    "$FAKE_BIN_DIR/codex 999999"
+# Keep the focused pane in the captured window and point its working
+# directory at the fixture repository.
+tmux respawn-pane -k -t "$MAIN_PANE" -c "$FAKE_REPO" \
+    "$FAKE_BIN_DIR/claude 999999"
 
 # Launch the sidebar via respawn-pane with an explicit PATH. The user's
 # fish login shell prepends homebrew (where the real `gh` lives) to
@@ -147,9 +145,8 @@ tmux respawn-pane -k -t "$PANE_WAITING" -c "$FAKE_REPO" \
 tmux respawn-pane -k -t "$SIDEBAR_PANE" -e "PATH=$PATH" "$BIN"
 sleep 2.0
 
-# Switch the bottom panel to the Git tab and give the git worker a
-# beat to finish its fetch cycle (shortstat, ahead/behind, gh PR).
-tmux send-keys -t "$SIDEBAR_PANE" BTab
+# Focus the Git tab and let the worker collect status and the PR number.
+tmux send-keys -t "$SIDEBAR_PANE" Right
 sleep 1.5
 
 capture_single

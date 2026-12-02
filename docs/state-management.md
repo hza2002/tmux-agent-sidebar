@@ -110,7 +110,7 @@ Per-pane file-based state:
 | Field | Update Frequency | Description |
 |-------|-----------------|-------------|
 | `repo_groups` | Every 1s | Panes grouped by git repo root and ordered by workflow tier: urgent, unread completion, active work, reviewed/parked. Each tier is newest-first. |
-| `focus_state.focused_pane_id` | Every 1s, plus immediately on user-initiated pane jumps | Currently focused agent pane |
+| `focus_state.focused_pane_id`, `focus_state.focused_pane_path` | Every 1s and on tmux focus signals | Last observed active pane and working directory in the sidebar's window. Includes plain shell panes and is retained while the sidebar has focus |
 | `focus_state.sidebar_focused` | Every 1s | Whether sidebar pane itself has focus |
 | `focus_state.focus` | On user input | UI focus: `Filter` / `Panes` / `ActivityLog`; input also triggers an immediate redraw so focus changes appear without waiting for the next poll tick |
 | `focus_state.pending_g` | On input | Local Vim `gg` prefix with a one-second lifetime, bound to its starting focus; consumed or cancelled by subsequent input, never persisted |
@@ -142,8 +142,7 @@ Per-pane file-based state:
 | `bottom_panel_height` | Once at startup | Bottom-panel height in lines from `@sidebar_bottom_height` (`0` hides the panel) |
 | `pane_states.seen` | Every 1s | Set of pane IDs that have been seen as agents (bundled with `pane_states.map` under the `PaneRuntimeMap` wrapper) |
 | `version_notice` | Test/debug fixtures only | Optional version-notice rendering state; production never performs a remote update check |
-| `sessions.names` | Every 10s (background thread) | `session_id → native title` map for Claude, Codex, and Kimi; scanned by `session_poll_loop` in `app/workers.rs` and reapplied on every pane snapshot. Claude transcript offsets stay in the worker; OpenCode titles come from `@pane_name` |
-| `sessions.dirty` | On session map refresh / application tick | Marks the session map as changed so the per-pane session label walk only runs when needed |
+| `sessions.names` | Every 10s (background thread) | `session_id → native title` map for Claude, Codex, and Kimi; scanned by `session_poll_loop` in `app/workers.rs` and applied when either the title map or a pane snapshot arrives. Claude transcript offsets stay in the worker; OpenCode titles come from `@pane_name` |
 | `quota.codex` / `quota.kimi` | Codex: passive observations from the usage worker, with adaptive fallback; Kimi: existing 60s–5min active / 5min+jitter idle polling | Codex quota and account usage share the running daemon identity. Ephemeral exact-turn attributed rollout windows update the display independently of API failures. Active reads use the existing daemon control socket, not disk credentials or a spawned server. The passive state retains an API baseline for conflict revocation and rejects obsolete account deliveries. Kimi behavior is unchanged. Missing daemon is a fetch failure; an explicitly nonofficial daemon login is unavailable. Reset stamps are Unix seconds. See Quota failure recovery below for fallback deadlines and error semantics |
 | `quota_enabled` | Once at startup | Whether the quota block renders (from `@sidebar_quota`, default `on`). The renderer reserves rows only from the space the agent list does not use, collapsing full (header + one row per subscription: both windows with percentages and reset countdowns) → compact (same rows without the header and countdowns) → hidden. Percentages are colored on a configurable battery scale (`@sidebar_color_quota_*`) and the subscription name uses its agent identity color |
 | `quota.kimi_enabled` | Once at startup | Whether the Kimi row exists at all (from `@sidebar_quota_kimi`, default `on`). `off` swaps the Kimi fetcher for the `Unavailable` stub — no HTTP request, no credentials read, no refresh-token rotation against `~/.kimi-code/credentials/kimi-code.json` — and drops the row including its first-result placeholder; Codex is unaffected |
@@ -281,7 +280,8 @@ TUI main loop (app::run in app.rs; submodules app/{setup,workers,input,render})
     → refresh_port_data()            ← updates PaneRuntimeState.ports
     → scan_session_process_snapshot() ← detects dead panes and clears stale tmux metadata
                         ↓
-  → git_rx.try_recv()                ← receives GitData from background thread
+  → Git worker                       ← target is the focused path while Git is visible
+    → path-tagged GitData            ← applied only for the current target
   → notices popup render/copy state  ← derived from AppState plugin fields
                         ↓
   → ui::draw() renders frame         ← reads all AppState fields
@@ -366,6 +366,7 @@ struct FocusState {
     pending_g: Option<(Instant, Focus)>,
     focus: Focus,
     focused_pane_id: Option<String>,
+    focused_pane_path: Option<String>,
     prev_focused_pane_id: Option<String>,
 }
 
@@ -391,7 +392,6 @@ struct ActivityState {
 /// never blocks on `~/.claude/sessions/*.json` reads.
 struct SessionNamesState {
     names: HashMap<String, String>,
-    dirty: bool,
 }
 
 /// Frame-scoped render output cached for click hit-testing. Rewritten
@@ -442,7 +442,7 @@ struct NoticesState {
 1. `selected_pane_row` is always < `layout.pane_row_targets.len()` — clamped in `rebuild_row_targets()`
 2. `activity.entries` contains only the focused pane's entries — cleared on focus change
 3. Tab preferences persist per pane in `PaneRuntimeState.tab_pref` and are restored on focus change. They vanish together with the rest of `PaneRuntimeState` when the pane is pruned, so a relaunched agent starts on the default tab
-4. Git fetching respects the `git_tab_active` flag — stops when tab is hidden
+4. Background Git polling runs when Git is selected in the bottom panel or rendered in the band.
 5. Task progress has a 3-second debounce — prevents flicker when agent briefly pauses
 6. Global state persists via tmux variables across sidebar pane moves and restarts
 7. Scroll positions are independent per panel — agents, activity, git each have their own `ScrollState`

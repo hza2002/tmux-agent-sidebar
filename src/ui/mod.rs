@@ -41,11 +41,6 @@ pub fn bottom_panel_height_from_options(opts: &HashMap<String, String>) -> u16 {
         .unwrap_or(BOTTOM_PANEL_HEIGHT)
 }
 
-pub fn bottom_panel_height_from_tmux() -> u16 {
-    let opts = tmux::get_all_global_options();
-    bottom_panel_height_from_options(&opts)
-}
-
 /// Read `@sidebar_pet` from tmux global options, defaulting to `false` (off).
 /// The pet inherited from upstream reads as noise in this fork's filler band,
 /// so it stays opt-in until a legible replacement lands.
@@ -55,11 +50,6 @@ pub fn pet_enabled_from_options(opts: &HashMap<String, String>) -> bool {
         .map(|s| s.trim().to_ascii_lowercase())
         .map(|s| matches!(s.as_str(), "on" | "true" | "1" | "yes"))
         .unwrap_or(false)
-}
-
-pub fn pet_enabled_from_tmux() -> bool {
-    let opts = crate::tmux::get_all_global_options();
-    pet_enabled_from_options(&opts)
 }
 
 /// Read `@sidebar_band` from tmux global options, defaulting to `true` (on).
@@ -73,10 +63,6 @@ pub fn band_enabled_from_options(opts: &HashMap<String, String>) -> bool {
         .unwrap_or(true)
 }
 
-pub fn band_enabled_from_tmux() -> bool {
-    band_enabled_from_options(&crate::tmux::get_all_global_options())
-}
-
 /// Read `@sidebar_quota` from tmux global options, defaulting to `true` (on).
 /// Accepts `on`/`off`, `true`/`false`, `1`/`0` (case-insensitive).
 pub fn quota_enabled_from_options(opts: &HashMap<String, String>) -> bool {
@@ -84,11 +70,6 @@ pub fn quota_enabled_from_options(opts: &HashMap<String, String>) -> bool {
         .map(|s| s.trim().to_ascii_lowercase())
         .map(|s| !matches!(s.as_str(), "off" | "false" | "0" | "no"))
         .unwrap_or(true)
-}
-
-pub fn quota_enabled_from_tmux() -> bool {
-    let opts = crate::tmux::get_all_global_options();
-    quota_enabled_from_options(&opts)
 }
 
 /// Read `@sidebar_quota_kimi` from tmux global options, defaulting to `true`
@@ -100,11 +81,6 @@ pub fn quota_kimi_enabled_from_options(opts: &HashMap<String, String>) -> bool {
         .map(|s| s.trim().to_ascii_lowercase())
         .map(|s| !matches!(s.as_str(), "off" | "false" | "0" | "no"))
         .unwrap_or(true)
-}
-
-pub fn quota_kimi_enabled_from_tmux() -> bool {
-    let opts = crate::tmux::get_all_global_options();
-    quota_kimi_enabled_from_options(&opts)
 }
 
 // ── public entry point ──────────────────────────────────────────────

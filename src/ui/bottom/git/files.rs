@@ -129,9 +129,9 @@ pub(super) fn render_untracked_section(
         theme,
     ));
 
-    for name in files.iter().take(MAX_CHANGED_FILES) {
+    for path in files.iter().take(MAX_CHANGED_FILES) {
         let max_name_w = inner_w.saturating_sub(2); // "? " prefix
-        let truncated_name = truncate_to_width(name, max_name_w);
+        let truncated_name = truncate_to_width(&crate::git::display_name(path), max_name_w);
         lines.push(Line::from(vec![
             Span::styled("?", Style::default().fg(theme.text_muted)),
             Span::raw(" "),

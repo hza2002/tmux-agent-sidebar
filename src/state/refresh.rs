@@ -68,13 +68,14 @@ impl AppState {
     ) {
         let was_sidebar_focused = self.focus_state.sidebar_focused;
         let previous_focused_pane_id = self.focus_state.focused_pane_id.clone();
-        let observed_focused_pane_id = if sidebar_focused || !window_active {
+        let observed_focused_pane = if sidebar_focused || !window_active {
             None
         } else {
-            tmux::find_active_pane(&self.tmux_pane).map(|(id, _)| id)
+            tmux::find_active_pane(&self.tmux_pane)
         };
-        if let Some(id) = &observed_focused_pane_id {
+        if let Some((id, path)) = &observed_focused_pane {
             self.focus_state.focused_pane_id = Some(id.clone());
+            self.focus_state.focused_pane_path = Some(path.clone());
         }
         self.update_response_review_flow(
             &mut sessions,
@@ -83,42 +84,15 @@ impl AppState {
                 sidebar_focused,
                 window_active,
                 previous_pane_id: previous_focused_pane_id.as_deref(),
-                observed_pane_id: observed_focused_pane_id.as_deref(),
+                observed_pane_id: observed_focused_pane.as_ref().map(|(id, _)| id.as_str()),
                 changed_at: crate::time::now_epoch_millis(),
             },
         );
         self.focus_state.sidebar_focused = sidebar_focused;
-        // Capture the prior `pane_id → session_id` map so we can detect
-        // anything that should re-trigger `refresh_session_names`:
-        //   - a brand-new pane_id (first appearance)
-        //   - an existing pane whose session_id changed (e.g. /clear or
-        //     a Codex session swap reuses the same pane_id but binds a
-        //     new session label)
-        let prev_session_ids: HashMap<String, Option<String>> = self
-            .repo_groups
-            .iter()
-            .flat_map(|g| {
-                g.panes
-                    .iter()
-                    .map(|(p, _)| (p.pane_id.clone(), p.session_id.clone()))
-            })
-            .collect();
         self.repo_groups = crate::group::group_panes_by_repo(&sessions);
         // Fresh query panes have no file-scanned title. Reapply the cached map
         // every snapshot, not just once after each 10-second scan.
         self.refresh_session_names();
-        if !self.sessions.dirty
-            && self
-                .repo_groups
-                .iter()
-                .flat_map(|g| g.panes.iter())
-                .any(|(p, _)| match prev_session_ids.get(&p.pane_id) {
-                    None => true,
-                    Some(prev_sid) => *prev_sid != p.session_id,
-                })
-        {
-            self.sessions.dirty = true;
-        }
         self.prune_pane_states_to_current_panes();
         self.rebuild_row_targets();
         self.publish_quota_agent_activity();
@@ -279,10 +253,6 @@ impl AppState {
                 self.apply_session_snapshot(focused, window_active, sessions);
             }
         }
-        if self.sessions.dirty {
-            self.refresh_session_names();
-            self.sessions.dirty = false;
-        }
         self.refresh_activity_data();
         self.request_usage_scan_on_agent_activity();
         window_active
@@ -312,10 +282,12 @@ impl AppState {
         }
     }
 
-    /// Apply the current `session_id → name` map to each pane so the
-    /// sidebar can render `/rename`-assigned labels. The map itself is
-    /// refreshed off-thread by `session_poll_loop` in `main.rs`; this
-    /// function only consumes the cached snapshot.
+    /// Cache a completed native-title scan and update the current pane rows.
+    pub(crate) fn apply_session_names(&mut self, names: HashMap<String, String>) {
+        self.sessions.names = names;
+        self.refresh_session_names();
+    }
+
     fn refresh_session_names(&mut self) {
         for group in &mut self.repo_groups {
             for (pane, _) in &mut group.panes {
@@ -1278,7 +1250,6 @@ mod tests {
             .sessions
             .names
             .insert("sess-a".into(), "Cached topic".into());
-        state.sessions.dirty = false;
         let mut opencode = pane_with_session("%2", "sess-b");
         opencode.agent = tmux::AgentType::OpenCode;
         opencode.session_name = "Plugin topic".into();
@@ -1288,7 +1259,6 @@ mod tests {
                 true,
                 test_session(vec![pane_with_session("%1", "sess-a"), opencode.clone()]),
             );
-            state.refresh_session_names();
             let names: HashMap<_, _> = state
                 .repo_groups
                 .iter()
@@ -1301,15 +1271,15 @@ mod tests {
     }
 
     #[test]
-    fn refresh_session_names_applies_cached_map_to_panes() {
+    fn apply_session_names_updates_existing_rows_without_a_new_pane_snapshot() {
         let mut state = state_with_panes(vec![
             pane_with_session("%1", "sess-a"),
             pane_with_session("%2", "sess-b"),
         ]);
-        state.sessions.names.insert("sess-a".into(), "alpha".into());
-        state.sessions.names.insert("sess-b".into(), "beta".into());
-
-        state.refresh_session_names();
+        state.apply_session_names(HashMap::from([
+            ("sess-a".into(), "alpha".into()),
+            ("sess-b".into(), "beta".into()),
+        ]));
 
         let names: Vec<&str> = state.repo_groups[0]
             .panes
@@ -1338,38 +1308,18 @@ mod tests {
     }
 
     #[test]
-    fn apply_session_snapshot_marks_dirty_when_existing_pane_swaps_session_id() {
-        // Pane %1 keeps the same pane_id across snapshots but its
-        // session_id changes (e.g. the agent restarted with a new
-        // Claude session). Without dirty propagation,
-        // refresh_session_names would be skipped and the UI would
-        // keep showing the old session label forever.
+    fn apply_session_snapshot_uses_the_title_for_the_new_session_id() {
         let mut state = state_with_panes(vec![pane_with_session("%1", "sess-old")]);
-        state.sessions.dirty = false;
+        state.apply_session_names(HashMap::from([
+            ("sess-old".into(), "Old topic".into()),
+            ("sess-new".into(), "New topic".into()),
+        ]));
+        assert_eq!(state.repo_groups[0].panes[0].0.session_name, "Old topic");
 
         let next_sessions = test_session(vec![pane_with_session("%1", "sess-new")]);
         state.apply_session_snapshot(false, true, next_sessions);
 
-        assert!(
-            state.sessions.dirty,
-            "session_names_dirty must be set when an existing pane's session_id changes"
-        );
-    }
-
-    #[test]
-    fn apply_session_snapshot_does_not_mark_dirty_when_session_ids_unchanged() {
-        // Same pane, same session_id across snapshots — no need to
-        // re-walk every pane, dirty flag should stay clear.
-        let mut state = state_with_panes(vec![pane_with_session("%1", "sess-a")]);
-        state.sessions.dirty = false;
-
-        let next_sessions = test_session(vec![pane_with_session("%1", "sess-a")]);
-        state.apply_session_snapshot(false, true, next_sessions);
-
-        assert!(
-            !state.sessions.dirty,
-            "session_names_dirty must remain clear when nothing changed"
-        );
+        assert_eq!(state.repo_groups[0].panes[0].0.session_name, "New topic");
     }
 
     #[test]

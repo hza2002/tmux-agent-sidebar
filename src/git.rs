@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,27 @@ pub struct GitData {
 
 impl GitData {
     pub fn changed_file_count(&self) -> usize {
-        self.staged_files.len() + self.unstaged_files.len() + self.untracked_files.len()
+        let unstaged_count = self.unstaged_files.len() + self.untracked_files.len();
+        let total = self.staged_files.len() + unstaged_count;
+        if self.staged_files.is_empty() || unstaged_count == 0 {
+            return total;
+        }
+
+        // Untracked paths are absent from the index, so only the staged group
+        // can overlap another group, including a staged deletion recreated on disk.
+        let staged: HashSet<_> = self
+            .staged_files
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let overlaps = self
+            .unstaged_files
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .chain(self.untracked_files.iter().map(String::as_str))
+            .filter(|path| staged.contains(path))
+            .count();
+        total - overlaps
     }
 }
 
@@ -40,37 +61,26 @@ impl GitData {
 pub fn fetch_git_data(path: &str) -> GitData {
     let mut data = GitData::default();
 
-    // Parse git status --short to classify files into staged/unstaged/untracked
-    if let Some(text) = run_git(path, &["status", "--short"]) {
-        parse_status_short(&text, &mut data);
-    }
-
-    if let Some(text) = run_git(path, &["diff", "--shortstat"]) {
-        data.diff_stat = parse_diff_stat(&text);
-    }
-
-    if let Some(text) = run_git(path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
-        data.branch = text.trim().to_string();
-    }
-
-    if let Some(text) = run_git(
+    let Some(status) = run_git(
         path,
-        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
-    ) {
-        let parts: Vec<&str> = text.split('\t').collect();
-        if parts.len() == 2 {
-            let ahead = parts[0].parse().unwrap_or(0);
-            let behind = parts[1].parse().unwrap_or(0);
-            data.ahead_behind = Some((ahead, behind));
-        }
-    }
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--ahead-behind",
+            "-z",
+        ],
+    ) else {
+        return data;
+    };
+    parse_status(&status, &mut data);
 
-    apply_numstat(
-        path,
-        &["diff", "--cached", "--numstat"],
-        &mut data.staged_files,
-    );
-    apply_numstat(path, &["diff", "--numstat"], &mut data.unstaged_files);
+    if !data.staged_files.is_empty() {
+        file_stats(path, true, &mut data.staged_files);
+    }
+    if !data.unstaged_files.is_empty() {
+        data.diff_stat = file_stats(path, false, &mut data.unstaged_files);
+    }
 
     if let Some(text) = run_git(path, &["remote", "get-url", "origin"]) {
         data.remote_url = normalize_git_url(&text);
@@ -84,44 +94,17 @@ pub fn fetch_git_data(path: &str) -> GitData {
 /// times out. Bounded by a 5s deadline so a hung `gh` cannot stall the git
 /// polling thread.
 pub fn fetch_pr_number(path: &str) -> Option<String> {
-    let mut child = Command::new("gh")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["pr", "view", "--json", "number", "-q", ".number"])
-        .current_dir(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success()
-                    && let Some(stdout) = child.stdout.take()
-                {
-                    use std::io::Read;
-                    let mut buf = String::new();
-                    let mut reader = stdout;
-                    let _ = reader.read_to_string(&mut buf);
-                    let num = buf.trim().to_string();
-                    if !num.is_empty() {
-                        return Some(num);
-                    }
-                }
-                return None;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(_) => return None,
-        }
-    }
+    let output = crate::bounded_command::output(
+        Command::new("gh")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["pr", "view", "--json", "number", "-q", ".number"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::null()),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .ok()?;
+    let number = output.trim();
+    (!number.is_empty()).then(|| number.to_owned())
 }
 
 /// Single-slot PR-number cache keyed by `(path, branch)` with a TTL. The git
@@ -182,107 +165,127 @@ impl PrCache {
     }
 }
 
-/// Parse `git status --short` output into staged/unstaged/untracked categories.
-///
-/// Each line has the format `XY filename` where:
-/// - X = index (staged) status
-/// - Y = worktree (unstaged) status
-/// - `??` = untracked
-pub(crate) fn parse_status_short(text: &str, data: &mut GitData) {
-    for line in text.lines() {
-        if line.len() < 3 {
+/// Porcelain v2 with -z keeps paths repository-relative, unquoted and separate
+/// from metadata, even when the pane is in a subdirectory.
+fn parse_status(text: &str, data: &mut GitData) {
+    let mut records = text.split_terminator('\0');
+    let mut unborn = false;
+    while let Some(record) = records.next() {
+        if let Some(branch) = record.strip_prefix("# branch.head ") {
+            data.branch = if branch == "(detached)" {
+                "HEAD"
+            } else {
+                branch
+            }
+            .into();
             continue;
         }
-        let x = line.as_bytes()[0] as char;
-        let y = line.as_bytes()[1] as char;
-        // Handle renames: "R  old -> new" format
-        let raw_name = &line[3..];
-        let full_path = normalize_git_path(raw_name);
-        let is_dir = full_path.ends_with('/');
-        let name_trimmed = full_path.trim_end_matches('/');
-        let mut basename = name_trimmed
-            .rsplit('/')
-            .next()
-            .unwrap_or(name_trimmed)
-            .to_string();
-        if is_dir {
-            basename.push('/');
-        }
-
-        if x == '?' && y == '?' {
-            data.untracked_files.push(basename);
+        if record == "# branch.oid (initial)" {
+            unborn = true;
             continue;
         }
-
-        // Staged: X is M, A, D, R, or C
-        if matches!(x, 'M' | 'A' | 'D' | 'R' | 'C') {
-            let status = if x == 'R' || x == 'C' { 'M' } else { x };
-            data.staged_files.push(GitFileEntry {
-                status,
-                name: basename.clone(),
-                path: full_path.clone(),
-                additions: 0,
-                deletions: 0,
-            });
+        if let Some(counts) = record.strip_prefix("# branch.ab +") {
+            data.ahead_behind = counts
+                .split_once(" -")
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+            continue;
         }
-
-        // Unstaged: Y is M or D
-        if matches!(y, 'M' | 'D') {
-            data.unstaged_files.push(GitFileEntry {
-                status: y,
-                name: basename,
-                path: full_path,
-                additions: 0,
-                deletions: 0,
-            });
+        if let Some(path) = record.strip_prefix("? ") {
+            data.untracked_files.push(path.into());
+            continue;
         }
-    }
-}
-
-/// Apply numstat diff data to a list of file entries.
-fn apply_numstat(path: &str, args: &[&str], entries: &mut [GitFileEntry]) {
-    if let Some(text) = run_git(path, args) {
-        let numstat = parse_numstat(&text);
-        for entry in entries {
-            if let Some((add, del)) = numstat
-                .get(entry.path.as_str())
-                .or_else(|| numstat.get(entry.name.as_str()))
-            {
-                entry.additions = *add;
-                entry.deletions = *del;
+        // Each tracked record has a fixed number of fields before its path.
+        let fields = match record.as_bytes().first() {
+            Some(b'1') => 9,
+            Some(b'2') => {
+                records.next(); // original path, following the destination record
+                10
             }
+            Some(b'u') => 11,
+            _ => continue,
+        };
+        let mut parts = record.splitn(fields, ' ');
+        let Some([index, worktree]) = parts.nth(1).map(str::as_bytes) else {
+            continue;
+        };
+        let Some(path) = parts.last() else {
+            continue;
+        };
+        let entry = |status| GitFileEntry {
+            status: match status {
+                b'R' | b'C' => 'M',
+                other => char::from(other),
+            },
+            name: display_name(path),
+            path: path.into(),
+            additions: 0,
+            deletions: 0,
+        };
+        if *index != b'.' {
+            data.staged_files.push(entry(*index));
         }
+        if *worktree != b'.' {
+            data.unstaged_files.push(entry(*worktree));
+        }
+    }
+    // A PR lookup requires an existing commit.
+    if unborn {
+        data.branch.clear();
     }
 }
 
-/// Parse `git diff --numstat` output into a map of filename -> (additions, deletions).
-fn parse_numstat(text: &str) -> std::collections::HashMap<String, (usize, usize)> {
-    let mut map = std::collections::HashMap::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 3 {
-            let add: usize = parts[0].parse().unwrap_or(0);
-            let del: usize = parts[1].parse().unwrap_or(0);
-            let path = normalize_git_path(parts[2]);
-            let basename = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
-            map.insert(path.clone(), (add, del));
-            if basename != path {
-                map.insert(basename, (add, del));
+pub(crate) fn display_name(path: &str) -> String {
+    let base = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path);
+    let mut name = String::new();
+    for ch in base.chars() {
+        if ch.is_control() {
+            name.extend(ch.escape_default());
+        } else {
+            name.push(ch);
+        }
+    }
+    if path.ends_with('/') {
+        name.push('/');
+    }
+    name
+}
+
+/// Use the same diff for per-file counts and totals. With -z a rename is
+/// encoded as an empty path followed by the original and destination paths.
+fn file_stats(path: &str, staged: bool, entries: &mut [GitFileEntry]) -> Option<(usize, usize)> {
+    let mut args = vec!["diff", "--no-relative", "--numstat", "-z"];
+    if staged {
+        args.push("--cached");
+    }
+    let text = run_git(path, &args)?;
+    let mut records = text.split_terminator('\0');
+    let mut stats = std::collections::HashMap::new();
+    let mut total = (0, 0);
+    while let Some(record) = records.next() {
+        let mut parts = record.splitn(3, '\t');
+        let added: usize = parts.next()?.parse().unwrap_or(0);
+        let deleted: usize = parts.next()?.parse().unwrap_or(0);
+        let path = match parts.next()? {
+            "" => {
+                records.next()?;
+                records.next()?
             }
+            path => path,
+        };
+        stats.insert(path, (added, deleted));
+        total.0 += added;
+        total.1 += deleted;
+    }
+    for entry in entries {
+        if let Some(counts) = stats.get(entry.path.as_str()) {
+            (entry.additions, entry.deletions) = *counts;
         }
     }
-    map
-}
-
-fn normalize_git_path(path: &str) -> String {
-    let path = path.trim();
-    if let Some((_, new_path)) = path.rsplit_once(" -> ") {
-        new_path.trim().to_string()
-    } else if let Some((_, new_path)) = path.rsplit_once(" => ") {
-        new_path.trim().to_string()
-    } else {
-        path.to_string()
-    }
+    Some(total)
 }
 
 pub(crate) fn run_git(path: &str, args: &[&str]) -> Option<String> {
@@ -294,10 +297,6 @@ pub(crate) fn run_git(path: &str, args: &[&str]) -> Option<String> {
         .output()
         .ok()?;
     if output.status.success() {
-        // Trailing whitespace only: `git status --short` starts its first row
-        // with a space for an unstaged-only change, and trimming the front of
-        // the output moves that space into the index column, which reclassifies
-        // the row as staged and slices the first character off the path.
         let s = String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .to_string();
@@ -372,32 +371,6 @@ pub fn branch_delete(repo: &str, branch: &str) -> Result<(), String> {
     run_git_capture(repo, &["branch", "-D", branch]).map(|_| ())
 }
 
-pub(crate) fn parse_diff_stat(text: &str) -> Option<(usize, usize)> {
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let mut insertions = 0usize;
-    let mut deletions = 0usize;
-    for part in text.split(',') {
-        let part = part.trim();
-        if part.contains("insertion") {
-            insertions = part
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        } else if part.contains("deletion") {
-            deletions = part
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    }
-    Some((insertions, deletions))
-}
-
 pub(crate) fn normalize_git_url(url: &str) -> String {
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("git@") {
@@ -414,34 +387,6 @@ pub(crate) fn normalize_git_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_diff_stat_both() {
-        let result = parse_diff_stat("2 files changed, 4 insertions(+), 2 deletions(-)");
-        assert_eq!(result, Some((4, 2)));
-    }
-
-    #[test]
-    fn parse_diff_stat_insertions_only() {
-        let result = parse_diff_stat("1 file changed, 5 insertions(+)");
-        assert_eq!(result, Some((5, 0)));
-    }
-
-    #[test]
-    fn parse_diff_stat_deletions_only() {
-        let result = parse_diff_stat("1 file changed, 3 deletions(-)");
-        assert_eq!(result, Some((0, 3)));
-    }
-
-    #[test]
-    fn parse_diff_stat_empty() {
-        assert_eq!(parse_diff_stat(""), None);
-    }
-
-    #[test]
-    fn parse_diff_stat_whitespace() {
-        assert_eq!(parse_diff_stat("   "), None);
-    }
 
     #[test]
     fn normalize_git_url_ssh() {
@@ -472,151 +417,82 @@ mod tests {
         assert_eq!(normalize_git_url("/local/path/repo"), "/local/path/repo");
     }
 
-    // ─── parse_status_short tests ────────────────────────────────
-
     #[test]
-    fn parse_status_short_staged_modified() {
-        let mut data = GitData::default();
-        parse_status_short("M  src/app.rs", &mut data);
+    fn git_panel_reads_repository_relative_paths_and_diff_counts_from_a_subdirectory() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let git = |args: &[&str]| run_git_capture(root, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        assert!(fetch_git_data(root).branch.is_empty());
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for folder in [dir.path(), sub.as_path()] {
+            fs::write(folder.join("文件.txt"), "first\nsecond\nthird\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "initial",
+        ]);
+        git(&["branch", "base"]);
+        git(&["branch", "--set-upstream-to=base"]);
+        let clean = fetch_git_data(root);
+        assert!(clean.unstaged_files.is_empty() && clean.staged_files.is_empty());
+        assert!(clean.diff_stat.is_none());
+
+        git(&["mv", "sub/文件.txt", "sub/new -> 文件.txt"]);
+        fs::write(
+            sub.join("new -> 文件.txt"),
+            "first\nsecond\nthird\nstaged\n",
+        )
+        .unwrap();
+        git(&["add", "sub/new -> 文件.txt"]);
+        fs::write(dir.path().join("文件.txt"), "changed\n").unwrap();
+        fs::write(
+            sub.join("new -> 文件.txt"),
+            "first\nsecond\nthird\nstaged\nmore\nlines\n",
+        )
+        .unwrap();
+        fs::write(sub.join("untracked\tfile"), "").unwrap();
+
+        let data = fetch_git_data(sub.to_str().unwrap());
+        assert_eq!(data.branch, "main");
+        assert_eq!(data.ahead_behind, Some((0, 0)));
+        assert_eq!(data.untracked_files, ["sub/untracked\tfile"]);
+        assert_eq!(data.changed_file_count(), 3);
         assert_eq!(data.staged_files.len(), 1);
+        assert_eq!(data.staged_files[0].path, "sub/new -> 文件.txt");
         assert_eq!(data.staged_files[0].status, 'M');
-        assert_eq!(data.staged_files[0].name, "app.rs");
-        assert_eq!(data.staged_files[0].path, "src/app.rs");
-        assert!(data.unstaged_files.is_empty());
-        assert!(data.untracked_files.is_empty());
-    }
+        assert_eq!(data.staged_files[0].additions, 1);
+        assert_eq!(data.staged_files[0].deletions, 0);
+        assert_eq!(data.unstaged_files.len(), 2);
+        for (path, counts) in [("文件.txt", (1, 3)), ("sub/new -> 文件.txt", (2, 0))] {
+            let entry = data.unstaged_files.iter().find(|e| e.path == path).unwrap();
+            assert_eq!((entry.additions, entry.deletions), counts);
+        }
+        assert_eq!(data.diff_stat, Some((3, 3)));
 
-    #[test]
-    fn parse_status_short_keeps_the_index_column_of_an_unstaged_row() {
-        // Regression guard: `git status --short` writes an unstaged-only change
-        // as `" M README.md"`. Trimming the leading space upstream (which
-        // `run_git` did) promoted the worktree flag into the index column, so
-        // README.md rendered as a staged `M` with its first letter sliced off
-        // (`EADME.md`).
-        let mut data = GitData::default();
-        parse_status_short(" M README.md", &mut data);
-        assert!(data.staged_files.is_empty(), "must stay unstaged");
-        assert_eq!(data.unstaged_files.len(), 1);
-        assert_eq!(data.unstaged_files[0].name, "README.md");
-        assert_eq!(data.unstaged_files[0].path, "README.md");
-    }
-
-    #[test]
-    fn parse_status_short_staged_added() {
-        let mut data = GitData::default();
-        parse_status_short("A  new.rs", &mut data);
-        assert_eq!(data.staged_files.len(), 1);
-        assert_eq!(data.staged_files[0].status, 'A');
-        assert_eq!(data.staged_files[0].name, "new.rs");
-    }
-
-    #[test]
-    fn parse_status_short_unstaged_modified() {
-        let mut data = GitData::default();
-        parse_status_short(" M config.toml", &mut data);
-        assert!(data.staged_files.is_empty());
-        assert_eq!(data.unstaged_files.len(), 1);
-        assert_eq!(data.unstaged_files[0].status, 'M');
-        assert_eq!(data.unstaged_files[0].name, "config.toml");
-    }
-
-    #[test]
-    fn parse_status_short_both_staged_and_unstaged() {
-        let mut data = GitData::default();
-        parse_status_short("MM src/lib.rs", &mut data);
-        assert_eq!(data.staged_files.len(), 1);
-        assert_eq!(data.staged_files[0].status, 'M');
-        assert_eq!(data.unstaged_files.len(), 1);
-        assert_eq!(data.unstaged_files[0].status, 'M');
-    }
-
-    #[test]
-    fn parse_status_short_untracked() {
-        let mut data = GitData::default();
-        parse_status_short("?? tmp/debug.log", &mut data);
-        assert!(data.staged_files.is_empty());
-        assert!(data.unstaged_files.is_empty());
-        assert_eq!(data.untracked_files, vec!["debug.log"]);
-    }
-
-    #[test]
-    fn parse_status_short_untracked_directory() {
-        let mut data = GitData::default();
-        parse_status_short("?? docs/superpowers/specs/", &mut data);
-        assert_eq!(data.untracked_files, vec!["specs/"]);
-    }
-
-    #[test]
-    fn parse_status_short_untracked_top_level_directory() {
-        let mut data = GitData::default();
-        parse_status_short("?? mydir/", &mut data);
-        assert_eq!(data.untracked_files, vec!["mydir/"]);
-    }
-
-    #[test]
-    fn parse_status_short_deleted() {
-        let mut data = GitData::default();
-        parse_status_short("D  old.rs", &mut data);
-        assert_eq!(data.staged_files.len(), 1);
-        assert_eq!(data.staged_files[0].status, 'D');
-    }
-
-    #[test]
-    fn parse_status_short_unstaged_deleted() {
-        let mut data = GitData::default();
-        parse_status_short(" D removed.rs", &mut data);
-        assert!(data.staged_files.is_empty());
-        assert_eq!(data.unstaged_files.len(), 1);
-        assert_eq!(data.unstaged_files[0].status, 'D');
-    }
-
-    #[test]
-    fn parse_status_short_rename() {
-        let mut data = GitData::default();
-        parse_status_short("R  old.rs -> new.rs", &mut data);
-        assert_eq!(data.staged_files.len(), 1);
-        assert_eq!(data.staged_files[0].status, 'M'); // renames shown as M
-        assert_eq!(data.staged_files[0].name, "new.rs");
-        assert_eq!(data.staged_files[0].path, "new.rs");
-    }
-
-    #[test]
-    fn parse_status_short_same_basename_keeps_distinct_paths() {
-        let mut data = GitData::default();
-        parse_status_short("M  src/app.rs\nM  tests/app.rs", &mut data);
-        assert_eq!(data.staged_files.len(), 2);
-        assert_eq!(data.staged_files[0].name, "app.rs");
-        assert_eq!(data.staged_files[0].path, "src/app.rs");
-        assert_eq!(data.staged_files[1].name, "app.rs");
-        assert_eq!(data.staged_files[1].path, "tests/app.rs");
-    }
-
-    #[test]
-    fn parse_numstat_keys_full_paths_before_basename_fallback() {
-        let map = parse_numstat("1\t0\tsrc/app.rs\n2\t1\ttests/app.rs");
-        assert_eq!(map.get("src/app.rs"), Some(&(1, 0)));
-        assert_eq!(map.get("tests/app.rs"), Some(&(2, 1)));
-    }
-
-    #[test]
-    fn parse_status_short_multiple_lines() {
-        let mut data = GitData::default();
-        parse_status_short(
-            "M  src/app.rs\nA  src/new.rs\n M config.toml\n?? tmp/log",
-            &mut data,
+        git(&["rm", "--cached", "--", "文件.txt"]);
+        let deleted = fetch_git_data(sub.to_str().unwrap());
+        assert!(
+            deleted
+                .untracked_files
+                .iter()
+                .any(|path| path == "文件.txt")
         );
-        assert_eq!(data.staged_files.len(), 2); // M staged + A staged
-        assert_eq!(data.unstaged_files.len(), 1); // M unstaged
-        assert_eq!(data.untracked_files.len(), 1); // ?? untracked
-    }
+        assert_eq!(deleted.changed_file_count(), 3);
 
-    #[test]
-    fn parse_status_short_empty() {
-        let mut data = GitData::default();
-        parse_status_short("", &mut data);
-        assert!(data.staged_files.is_empty());
-        assert!(data.unstaged_files.is_empty());
-        assert!(data.untracked_files.is_empty());
+        git(&["checkout", "--detach", "-q"]);
+        assert_eq!(fetch_git_data(root).branch, "HEAD");
     }
 
     // ─── PrCache tests ───────────────────────────────────────────────

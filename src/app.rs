@@ -10,8 +10,6 @@ use std::time::Duration;
 use crossterm::event::{self};
 use ratatui::{Terminal, backend::CrosstermBackend};
 
-use crate::state::BottomTab;
-
 mod input;
 mod render;
 mod setup;
@@ -35,16 +33,17 @@ pub fn run(
     let workers = workers::spawn(&state);
     let workers::Workers {
         git_rx,
+        git_target_tx,
         session_rx,
         quota_rx,
         usage_rx,
-        git_tab_active,
     } = workers;
 
     let mut last_refresh = std::time::Instant::now();
     let mut last_pet_tick = std::time::Instant::now();
     let refresh_interval = Duration::from_secs(1);
     let pet_interval = Duration::from_millis(200);
+    let mut git_target: Option<String> = None;
     let mut needs_redraw = true;
     let mut needs_full_redraw = false;
 
@@ -75,7 +74,7 @@ pub fn run(
                 if render::requires_full_redraw(&ev) {
                     needs_full_redraw = true;
                     needs_redraw = true;
-                } else if input::handle_event(ev, &mut state, &git_tab_active, terminal) {
+                } else if input::handle_event(ev, &mut state, terminal) {
                     needs_redraw = true;
                 }
                 if !event::poll(Duration::ZERO)? {
@@ -93,11 +92,11 @@ pub fn run(
 
         let sigusr1 = needs_refresh.swap(false, Ordering::Relaxed);
         if sigusr1 || last_refresh.elapsed() >= refresh_interval {
-            let previous_focused_pane_id = state.focus_state.focused_pane_id.clone();
+            let previous_focused_path = state.focus_state.focused_pane_path.clone();
             let is_window_active = state.refresh();
             state.refresh_codex_quota();
-            if state.focus_state.focused_pane_id != previous_focused_pane_id {
-                render::refresh_git_for_focused_pane(&mut state);
+            if state.focus_state.focused_pane_path != previous_focused_path {
+                state.apply_git_data(crate::git::GitData::default());
             }
             needs_redraw = true;
             if is_window_active {
@@ -109,18 +108,27 @@ pub fn run(
             } else {
                 window_inactive_count = window_inactive_count.saturating_add(1);
             }
-            git_tab_active.store(state.bottom_tab == BottomTab::GitStatus, Ordering::Relaxed);
             last_refresh = std::time::Instant::now();
         }
 
-        if let Ok(data) = git_rx.try_recv() {
-            state.apply_git_data(data);
-            needs_redraw = true;
+        let next_target = if workers::git_panel_visible(&state) {
+            state.focus_state.focused_pane_path.as_deref()
+        } else {
+            None
+        };
+        if next_target != git_target.as_deref() {
+            git_target = next_target.map(str::to_owned);
+            let _ = git_target_tx.send(git_target.clone());
+        }
+        for (path, data) in git_rx.try_iter() {
+            if Some(path.as_str()) == git_target.as_deref() {
+                state.apply_git_data(data);
+                needs_redraw = true;
+            }
         }
 
         if let Ok(names) = session_rx.try_recv() {
-            state.sessions.names = names;
-            state.sessions.dirty = true;
+            state.apply_session_names(names);
             needs_redraw = true;
         }
 

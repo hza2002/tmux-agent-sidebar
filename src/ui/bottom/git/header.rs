@@ -113,7 +113,8 @@ pub(super) fn render_git_header(
         lines.push(Line::from(left_spans));
     }
 
-    let has_changes = state.git.diff_stat.is_some() || state.git.changed_file_count() > 0;
+    let changed_file_count = state.git.changed_file_count();
+    let has_changes = state.git.diff_stat.is_some() || changed_file_count > 0;
 
     // Line 3: diff summary (+ins -del   N files)
     if has_changes {
@@ -122,7 +123,7 @@ pub(super) fn render_git_header(
             None => (Vec::new(), 0),
         };
 
-        let files_text = format!("{} files", state.git.changed_file_count());
+        let files_text = format!("{changed_file_count} files");
         let files_w = display_width(&files_text);
         let gap = pad_to(diff_w + files_w, inner_w);
         left_spans.push(Span::raw(gap));

@@ -40,10 +40,7 @@ pub use options::{
     SIDEBAR_WIDTH, get_all_global_options, get_option, get_pane_option_value,
     mark_response_reviewing, park_reviewed_response, set_pane_option, unset_pane_option,
 };
-pub use panes::{
-    find_active_pane, focused_pane_path, get_pane_path, get_sidebar_pane_info,
-    query_active_window_panes,
-};
+pub use panes::{find_active_pane, focused_pane_path, get_pane_path, get_sidebar_pane_info};
 pub use query::query_sessions;
 pub(crate) use query::query_sessions_with_process_snapshot;
 pub(crate) use query::split_tmux_fields;
