@@ -97,7 +97,7 @@ pane disappears (`prune_pane_states_to_current_panes`).
 | `pane_states.map[...].task_dismissed_total` | On task completion | Tracks dismissed completed-task counts |
 | `pane_states.map[...].inactive_since` | On status change | Debounce timestamp (3s grace before hiding tasks) |
 | `pane_states.map[...].tab_pref` | On user tab switch | Remembered bottom tab choice per pane (cleared on relaunch) |
-| `pane_states.map[...].task_progress_log_mtime` | Every 1s (refresh cycle) | mtime of the task-progress log last parsed; skips re-parsing when unchanged |
+| `pane_states.map[...].task_progress_log_version` | Every 1s (refresh cycle) | Modification time and size of the task-progress log last parsed; skips re-parsing when unchanged |
 
 Per-pane file-based state:
 
@@ -122,7 +122,7 @@ Per-pane file-based state:
 | `activity.entries` | Every 1s | Focused pane's activity entries (max 50) |
 | `activity.selected` | On user input / render | Cursor into `activity.entries`: the entry the block highlights and the one `y` copies (`0` = newest = top row). Re-anchored by `replace_entries` on every refresh, and scrolled into view each frame |
 | `activity.max_entries` | Once at startup | Max activity log entries to display |
-| `activity.log_cache` | Every 1s | `(focused_pane_id, mtime)` of the last-rendered activity log; skips re-reads when unchanged |
+| `activity.log_cache` | Every 1s | `(focused_pane_id, log_version)` of the last-rendered activity log; skips re-reads when unchanged |
 | `git` | Every 2s (bg thread) | Branch, diff stats, ahead/behind, PR number |
 | `bottom_tab` | On user input / auto-switch | Current bottom panel tab |
 | `theme` | Once at startup | Color theme from tmux `@sidebar_color_*` variables |
@@ -347,7 +347,7 @@ struct PaneRuntimeState {
     task_dismissed_total: Option<usize>,
     inactive_since: Option<u64>,
     tab_pref: Option<BottomTab>,
-    task_progress_log_mtime: Option<SystemTime>,
+    task_progress_log_version: Option<LogVersion>,
 }
 
 /// Wraps `PaneRuntimeState` per pane plus the set of pane IDs that
@@ -384,7 +384,7 @@ struct ActivityState {
     scroll: ScrollState,
     selected: usize,
     max_entries: usize,
-    log_cache: Option<(String, SystemTime)>,
+    log_cache: Option<(String, LogVersion)>,
 }
 
 /// Session-name map scanned by a background thread so the TUI thread

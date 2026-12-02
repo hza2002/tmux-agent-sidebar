@@ -115,17 +115,20 @@ fn log_file_path_in_server(dir: PathBuf, encoded: &str, tmux: Option<&str>) -> P
     dir.join(format!("tmux-agent-activity-{server}{encoded}.log"))
 }
 
-/// Last-modified time of a pane's activity log, or `None` when the file
-/// does not exist or its metadata cannot be queried.
-///
-/// The log is append-only with an occasional in-place truncation
-/// (`hook.rs` rewrites it when the line count exceeds 210), both of
-/// which bump the mtime, so refresh paths can use this as a cheap
-/// "anything to re-parse?" check before reading the file.
-pub fn log_mtime(pane_id: &str) -> Option<std::time::SystemTime> {
-    fs::metadata(log_file_path(pane_id))
-        .ok()
-        .and_then(|m| m.modified().ok())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogVersion {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+/// A cheap cache key for activity logs. File length detects appends that share
+/// a timestamp with the previous write on filesystems with coarser clocks.
+pub fn log_version(pane_id: &str) -> Option<LogVersion> {
+    let metadata = fs::metadata(log_file_path(pane_id)).ok()?;
+    Some(LogVersion {
+        modified: metadata.modified().ok()?,
+        len: metadata.len(),
+    })
 }
 
 fn parse_entry(line: &str) -> Option<ActivityEntry> {

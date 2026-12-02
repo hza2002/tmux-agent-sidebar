@@ -23,7 +23,7 @@ struct PaneTaskUpdate {
     progress: Option<TaskProgress>,
     dismissed_total: Option<usize>,
     inactive_since: Option<u64>,
-    log_mtime: Option<std::time::SystemTime>,
+    log_version: Option<activity::LogVersion>,
 }
 
 struct ResponseReviewSnapshot<'a> {
@@ -387,7 +387,7 @@ impl AppState {
         for group in &self.repo_groups {
             for (pane, _) in &group.panes {
                 let prior_state = self.pane_state(&pane.pane_id).cloned().unwrap_or_default();
-                let current_mtime = activity::log_mtime(&pane.pane_id);
+                let current_version = activity::log_version(&pane.pane_id);
                 // Skip the (full-file) re-parse when the activity log
                 // hasn't been touched since the last tick AND the pane
                 // is still active. We must still re-evaluate the
@@ -395,20 +395,15 @@ impl AppState {
                 // long-stalled progress bar gets dismissed even if the
                 // log file itself stops changing.
                 let agent_active = pane.status.is_active();
-                let log_unchanged =
-                    current_mtime.is_some() && current_mtime == prior_state.task_progress_log_mtime;
+                let log_unchanged = current_version.is_some()
+                    && current_version == prior_state.task_progress_log_version;
                 if log_unchanged && agent_active {
-                    // Just refresh the mtime bookkeeping so we don't
-                    // accidentally drop the cache on a future iteration
-                    // where current_mtime suddenly becomes None (e.g.
-                    // /tmp clean-up). All other prior_state fields
-                    // remain authoritative.
                     updates.push(PaneTaskUpdate {
                         pane_id: pane.pane_id.clone(),
                         progress: prior_state.task_progress.clone(),
                         dismissed_total: prior_state.task_dismissed_total,
                         inactive_since: None,
-                        log_mtime: current_mtime,
+                        log_version: current_version,
                     });
                     continue;
                 }
@@ -461,7 +456,7 @@ impl AppState {
                     progress: next_progress,
                     dismissed_total: next_dismissed_total,
                     inactive_since: next_inactive_since,
-                    log_mtime: current_mtime,
+                    log_version: current_version,
                 });
             }
         }
@@ -470,7 +465,7 @@ impl AppState {
             pane_state.inactive_since = update.inactive_since;
             pane_state.task_dismissed_total = update.dismissed_total;
             pane_state.task_progress = update.progress;
-            pane_state.task_progress_log_mtime = update.log_mtime;
+            pane_state.task_progress_log_version = update.log_version;
         }
     }
 
@@ -500,11 +495,11 @@ impl AppState {
             self.activity.log_cache = None;
             return;
         };
-        let current_mtime = activity::log_mtime(pane_id);
-        if let (Some(mtime), Some((cached_id, cached_mtime))) =
-            (current_mtime, self.activity.log_cache.as_ref())
+        let current_version = activity::log_version(pane_id);
+        if let (Some(version), Some((cached_id, cached_version))) =
+            (current_version, self.activity.log_cache.as_ref())
             && cached_id == pane_id
-            && *cached_mtime == mtime
+            && *cached_version == version
         {
             return;
         }
@@ -515,7 +510,7 @@ impl AppState {
         // `replace_entries` re-anchors the cursor: the refresh must not move the
         // copy target onto a different command.
         self.activity.replace_entries(entries);
-        self.activity.log_cache = current_mtime.map(|m| (pane_id.clone(), m));
+        self.activity.log_cache = current_version.map(|m| (pane_id.clone(), m));
     }
 }
 

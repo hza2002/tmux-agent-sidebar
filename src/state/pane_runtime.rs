@@ -17,10 +17,10 @@ pub struct PaneRuntimeState {
     /// automatically by `prune_pane_states_to_current_panes` when the
     /// pane disappears, so a relaunched pane starts fresh.
     pub tab_pref: Option<BottomTab>,
-    /// Last observed mtime of this pane's `/tmp/tmux-agent-activity*.log`.
+    /// Last observed version of this pane's `/tmp/tmux-agent-activity*.log`.
     /// Used by `refresh_task_progress` to skip the (potentially expensive)
     /// re-parse when the log has not been touched since the previous tick.
-    pub task_progress_log_mtime: Option<std::time::SystemTime>,
+    pub task_progress_log_version: Option<crate::activity::LogVersion>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +161,7 @@ mod tests {
         assert!(state.task_dismissed_total.is_none());
         assert!(state.inactive_since.is_none());
         assert!(state.tab_pref.is_none());
-        assert!(state.task_progress_log_mtime.is_none());
+        assert!(state.task_progress_log_version.is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use super::AppState;
 use crate::activity::ActivityEntry;
@@ -12,10 +12,10 @@ pub struct ActivityState {
     /// copies. `0` is the newest entry, which is the top row.
     pub selected: usize,
     pub max_entries: usize,
-    /// `(focused_pane_id, mtime)` of the activity log most recently
+    /// `(focused_pane_id, log_version)` of the activity log most recently
     /// rendered into `entries`. `refresh_activity_log` skips re-reading
     /// the log when neither field has changed.
-    pub log_cache: Option<(String, SystemTime)>,
+    pub log_cache: Option<(String, crate::activity::LogVersion)>,
 }
 
 impl ActivityState {
