@@ -24,8 +24,11 @@ authoritative during navigation and pane-only layout changes. The
 [width-restoration decision](2026-10-26-sidebar-width-restoration.md) adds a
 window-local exception for actual window-size changes: configured width is
 restored with one attached client, deferred while zoomed.
-Slots are owned only when their role, zero PID, live state, and empty TTY all
-match. Live sidebar ownership additionally requires either the lifecycle token
+Slots are owned only when the slot role is present, PID is zero or empty,
+and TTY is empty. Tmux 3.4 marks command-less panes as dead, so slot
+ownership ignores that flag. A retained pane that ran a process still
+reports a PID or a TTY.
+Live sidebar ownership additionally requires either the lifecycle token
 `@agent_sidebar_owner=tmux-agent-sidebar` or `@sidebar_pid` matching the pane
 PID. The token is written before process startup, closing the PID publication
 race. An invalid role marker is removed without killing that pane's process.

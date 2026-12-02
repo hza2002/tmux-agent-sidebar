@@ -46,7 +46,8 @@ Invariants:
 
 - target panes are resolved explicitly;
 - enabled intent is the only durable lifecycle policy; pane topology is derived;
-- slots require the owned role plus zero PID, empty TTY, and non-dead state;
+- slots require the owned role, zero or absent PID, and empty TTY. Tmux
+  versions report different dead flags for command-less slots;
 - existing slot geometry is authoritative during navigation and pane-only edits;
   a window-local observer restores configured width after actual window-size
   changes, deferring while zoomed and acting only with a sole attached client;

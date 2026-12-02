@@ -36,7 +36,9 @@ struct PaneRecord {
 
 impl PaneRecord {
     fn is_empty_slot(&self) -> bool {
-        self.role == SLOT_ROLE && self.pid == 0 && !self.dead && self.tty.is_empty()
+        // tmux 3.4 sets pane_dead for command-less panes. A retained
+        // process pane still has a recorded PID or TTY.
+        self.role == SLOT_ROLE && self.pid == 0 && self.tty.is_empty()
     }
 
     fn is_sidebar(&self) -> bool {
@@ -439,11 +441,15 @@ mod tests {
     #[test]
     fn parses_only_strict_empty_slot_shape() {
         let empty = parse_record("%2|@1|sidebar-slot|0|0|||").unwrap();
+        let empty_on_tmux_3_4 = parse_record("%5|@1|sidebar-slot|0|1|||").unwrap();
         let live = parse_record("%3|@1|sidebar-slot|123|0|/dev/ttys001||").unwrap();
         let dead = parse_record("%4|@1|sidebar-slot|123|1|||").unwrap();
+        let dead_with_tty = parse_record("%6|@1|sidebar-slot||1|/dev/ttys002||").unwrap();
         assert!(empty.is_empty_slot());
+        assert!(empty_on_tmux_3_4.is_empty_slot());
         assert!(!live.is_empty_slot());
         assert!(!dead.is_empty_slot());
+        assert!(!dead_with_tty.is_empty_slot());
     }
 
     #[test]
