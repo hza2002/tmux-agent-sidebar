@@ -29,12 +29,14 @@ pub(crate) fn prompt_for_agent(agent: &str) -> Option<String> {
             // this prompt into their shell.
             let exe_path =
                 crate::cli::setup::shell_quote(&std::env::current_exe().ok()?.to_string_lossy());
+            let (config, hooks) = crate::cli::setup::codex_setup_paths();
             Some(format!(
                 "Run {exe_path} setup codex --tmux-socket <absolute tmux server socket> \
-                 --codex-control-socket <absolute Codex daemon control socket>. Obtain both \
+                 --codex-control-socket <absolute Codex daemon control socket> using the \
+                 same CODEX_HOME as the Codex TUI. Obtain both \
                  paths explicitly from the user; never reuse a daemon-inherited pane. For \
                  an intentional --no-daemon deployment, use legacy setup codex. Before pasting the hooks, make sure \
-                 ~/.codex/config.toml contains:\n\
+                 {} contains:\n\
                  \n\
                  [features]\n\
                  hooks = true\n\
@@ -42,10 +44,12 @@ pub(crate) fn prompt_for_agent(agent: &str) -> Option<String> {
                  [tui]\n\
                  terminal_title = ['thread-id']\n\
                  \n\
-                 Add these hooks to ~/.codex/hooks.json, re-paste changed commands and trust \
+                 Add these hooks to {}, re-paste changed commands and trust \
                  them in Codex. Keep each tmux server's scoped hook entries when merging. If hooks already \
                  exist, merge them without making destructive changes. Restart \
-                 Codex after changing config.toml so the feature flag takes effect."
+                 Codex after changing config.toml so the feature flag takes effect.",
+                config.display(),
+                hooks.display(),
             ))
         }
         _ => None,
@@ -139,8 +143,9 @@ mod tests {
             "codex prompt missing current_exe path: {codex}"
         );
         assert!(codex.contains("setup codex"));
-        assert!(codex.contains("~/.codex/config.toml"));
-        assert!(codex.contains("~/.codex/hooks.json"));
+        let (config, hooks) = crate::cli::setup::codex_setup_paths();
+        assert!(codex.contains(config.to_string_lossy().as_ref()));
+        assert!(codex.contains(hooks.to_string_lossy().as_ref()));
         assert!(codex.contains("hooks = true"));
         assert!(codex.contains("Restart Codex"));
     }

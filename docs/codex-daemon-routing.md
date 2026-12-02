@@ -36,6 +36,8 @@ Both paths must be absolute; tmux socket paths must not contain commas. The
 command prints hook JSON to stdout and prerequisite guidance to stderr. It
 only generates output; it does not edit user configuration or trust records.
 Paths containing spaces or shell metacharacters are quoted in generated hooks.
+For a separate Codex home, set the same `CODEX_HOME` when running `setup` and
+starting the sidebar so setup guidance and hook notices refer to that home.
 
 Merge these settings into the Codex home's `config.toml`, preserving other
 settings and existing table entries:

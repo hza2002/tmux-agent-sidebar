@@ -578,9 +578,25 @@ where
     None
 }
 
-/// Return the default config path for `agent` under the current user's home.
+fn codex_home_override() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+pub(crate) fn codex_setup_paths() -> (PathBuf, PathBuf) {
+    let home = codex_home_override().unwrap_or_else(|| PathBuf::from("~/.codex"));
+    (home.join("config.toml"), home.join("hooks.json"))
+}
+
+/// Return the config path for `agent`.
 #[allow(dead_code)]
 pub(crate) fn config_path_for_agent(agent: &str) -> Option<PathBuf> {
+    if agent == "codex"
+        && let Some(home) = codex_home_override()
+    {
+        return Some(home.join("hooks.json"));
+    }
     let home = std::env::var_os("HOME")?;
     let home = PathBuf::from(home);
     match agent {
@@ -664,10 +680,19 @@ pub(crate) fn cmd_setup(args: &[String]) -> i32 {
             resolved.path
         );
     }
-    let (code, json) = run_setup(args, &resolved.path);
+    let (code, mut json) = run_setup(args, &resolved.path);
+    let (codex_config, codex_hooks) = codex_setup_paths();
+    if args.is_empty()
+        && let Some(output) = json.as_mut()
+    {
+        output["agents"]["codex"]["config_path"] =
+            serde_json::Value::String(codex_hooks.to_string_lossy().into_owned());
+    }
     if code == 0 && args.first().is_some_and(|agent| agent == "codex") {
         eprintln!(
-            "Codex daemon routing requires explicit --tmux-socket ABS and --codex-control-socket ABS. Legacy setup output is for --no-daemon. Merge into ~/.codex/config.toml:\n[tui]\nterminal_title = ['thread-id']\nEnable hooks, re-paste the generated hooks into ~/.codex/hooks.json, trust the changed commands, and restart Codex TUIs."
+            "Codex daemon routing requires explicit --tmux-socket ABS and --codex-control-socket ABS. Legacy setup output is for --no-daemon. Merge into {}:\n[tui]\nterminal_title = ['thread-id']\nEnable hooks, re-paste the generated hooks into {}, trust the changed commands, and restart Codex TUIs.",
+            codex_config.display(),
+            codex_hooks.display(),
         );
     }
     if let Some(v) = json {
