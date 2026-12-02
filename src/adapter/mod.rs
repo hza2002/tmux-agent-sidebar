@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub(crate) mod dsh;
 pub mod kimi;
 pub mod opencode;
 

@@ -1,11 +1,13 @@
 ---
 title: Agent support overview
-description: What the sidebar shows for Claude Code, Codex, OpenCode, and Kimi Code, side by side.
+description: What the sidebar shows for Claude Code, Codex, OpenCode, Kimi Code, and dsh-TUI.
 ---
 
 Claude Code, Codex, OpenCode, and Kimi Code work with the sidebar, but they expose different sets of hooks — so the sidebar's surface area is narrower for Codex and OpenCode than it is for Claude Code and Kimi Code.
 
-## Feature support by agent
+The native dsh-TUI observer reports the selected session's title, working directory, turn status, approval and question waits, and completion alerts. It omits prompt text, response bodies and tool history. See the [dsh installation and compatibility guide](https://github.com/hza2002/tmux-agent-sidebar/blob/main/docs/dsh-integration.md).
+
+## Hook and bridge support by agent
 
 | Feature                                  | Claude Code | Codex        | OpenCode     | Kimi Code    | Notes                                                                                                                           |
 | ---------------------------------------- | ----------- | ------------ | ------------ | ------------ | ------------------------------------------------------------------------------------------------------------------------------- |

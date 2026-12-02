@@ -657,20 +657,78 @@ fn run_setup(args: &[String], hook_script: &str) -> (i32, Option<serde_json::Val
             Some(snippet) => (0, Some(snippet)),
             None => {
                 eprintln!(
-                    "error: unknown agent '{}' (expected 'claude', 'codex', or 'kimi')",
+                    "error: unknown agent '{}' (expected 'claude', 'codex', 'kimi', or 'dsh')",
                     args[0]
                 );
                 (2, None)
             }
         },
         _ => {
-            eprintln!("usage: tmux-agent-sidebar setup [claude|codex|kimi]");
+            eprintln!("usage: tmux-agent-sidebar setup [claude|codex|kimi|dsh]");
             (2, None)
         }
     }
 }
 
+fn install_dsh_observer(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: tmux-agent-sidebar setup dsh [--node PATH] [--remove]";
+    let mut node = None;
+    let mut remove = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--node" if node.is_none() => {
+                let Some(path) = args
+                    .next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                else {
+                    eprintln!("{USAGE}");
+                    return 2;
+                };
+                node = Some(path);
+            }
+            "--remove" if !remove => remove = true,
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
+        }
+    }
+    let Some(script) = walk_up_from_exe(4, |dir| {
+        let script = dir.join("integrations/dsh/install.mjs");
+        script.is_file().then_some(script)
+    }) else {
+        eprintln!("error: cannot find integrations/dsh/install.mjs beside this checkout");
+        return 1;
+    };
+    let binary = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("dsh setup: cannot locate sidebar binary: {error}");
+            return 1;
+        }
+    };
+    let node = node.unwrap_or("node");
+    let mut command = std::process::Command::new(node);
+    command.arg(script).arg("--binary").arg(binary);
+    if remove {
+        command.arg("--remove");
+    }
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("dsh setup: cannot run {node:?}: {error}");
+            1
+        }
+    }
+}
+
 pub(crate) fn cmd_setup(args: &[String]) -> i32 {
+    if let [agent, options @ ..] = args
+        && agent == "dsh"
+    {
+        return install_dsh_observer(options);
+    }
     let resolved = resolve_hook_script();
     if !resolved.detected {
         eprintln!(

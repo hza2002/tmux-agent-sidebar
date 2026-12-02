@@ -291,8 +291,11 @@ impl AppState {
     fn refresh_session_names(&mut self) {
         for group in &mut self.repo_groups {
             for (pane, _) in &mut group.panes {
-                // OpenCode titles arrive through its plugin, not the file scanner.
-                if pane.agent == crate::tmux::AgentType::OpenCode {
+                // Plugin-owned titles arrive with the pane snapshot.
+                if matches!(
+                    pane.agent,
+                    crate::tmux::AgentType::OpenCode | crate::tmux::AgentType::Dsh
+                ) {
                     continue;
                 }
                 if let Some(sid) = &pane.session_id

@@ -189,8 +189,9 @@ Benchmarks are explicit ignored tests with temporary stores and aggregate output
 
 ## Decision Records
 
-Create `docs/decisions/YYYY-MM-DD-topic.md` only for changes that cross the soft
-divergence budget in the fork strategy. Use this minimal structure:
+Create `docs/decisions/YYYY-MM-DD-topic.md` for changes to entry points, core
+data flow, module ownership, or three or more hotspots, as specified in the
+[fork strategy](fork-strategy.md). Use this minimal structure:
 
 ```markdown
 # Decision: Topic
@@ -198,6 +199,17 @@ divergence budget in the fork strategy. Use this minimal structure:
 ## Context
 ## Chosen Seam
 ## Alternatives Rejected
-## Upstream Compatibility
-## Conflict and Removal Strategy
+## Local Compatibility
+## Migration and Removal Strategy
 ```
+
+### Native dsh snapshot ingress
+
+`integrations/dsh` observes public TUI selection and core session metadata.
+`adapter::dsh::Snapshot` validates the protocol; `cli::hook::dsh` owns locked
+ordering, process attribution and snapshot reconciliation. It does not fabricate
+Claude-style events. The existing tmux query and refresh loop render the result.
+`tmux::AGENT_STATE_KEYS` shares the full reset list between snapshot rebind and
+stale-process cleanup. `process::ProcessSnapshot` includes process start identity
+in its single bulk scan. See [the decision](../decisions/2026-11-11-dsh-observer.md)
+and [installation and limitations](../dsh-integration.md).

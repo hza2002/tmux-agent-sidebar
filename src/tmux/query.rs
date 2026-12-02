@@ -63,6 +63,7 @@ pub(super) mod pane_line_field {
     pub const TURN_ID: usize = 26;
     pub const COMPLETED_TURN_ID: usize = 27;
     pub const BACKGROUND_TASKS: usize = 28;
+    pub const DSH_STATE: usize = 29;
     pub const STATUS_CHANGED_AT: usize = 22; // absolute 28 (@pane_status_changed_at)
     /// Minimum number of fields the pane-line suffix must contain.
     /// Equals `session_line_field::MIN_FIELDS - PANE_LINE_OFFSET`.
@@ -109,6 +110,7 @@ fn pane_format() -> String {
         q(PANE_TURN_ID),
         q(PANE_COMPLETED_TURN_ID),
         q(PANE_BACKGROUND_TASKS),
+        q(super::PANE_DSH_STATE),
     ]
     .join("|")
 }
@@ -458,6 +460,30 @@ fn parse_pane_fields_with_processes(
         }
     }
 
+    if agent == AgentType::Dsh
+        && let Some(processes) = process_snapshot
+    {
+        let pid = pane_pid?;
+        processes.info_by_pid.get(&pid)?;
+        let raw = parts
+            .get(pane_line_field::DSH_STATE)
+            .map(String::as_str)
+            .unwrap_or("");
+        let valid = crate::adapter::dsh::Snapshot::parse(raw.as_bytes())
+            .is_some_and(|s| s.owner_alive(processes, pid));
+        if !valid {
+            let pane = &parts[pane_line_field::PANE_ID];
+            if let Ok(_lock) =
+                crate::pane_lock::PaneHookLock::acquire(pane, Some(std::time::Instant::now()))
+                && super::get_pane_option_value(pane, super::PANE_DSH_STATE) == raw
+                && super::get_pane_option_value(pane, PANE_AGENT) == "dsh"
+            {
+                clear_agent_pane_state(pane);
+            }
+            return None;
+        }
+    }
+
     // Prefer @pane_cwd (set by hook from agent's cwd) over pane_current_path
     let pane_cwd = &parts[pane_line_field::PANE_CWD];
     let path = if !pane_cwd.is_empty() {
@@ -492,7 +518,9 @@ fn parse_pane_fields_with_processes(
         pane_active: parts[pane_line_field::PANE_ACTIVE] == "1",
         status: PaneStatus::from_label(&parts[pane_line_field::PANE_STATUS]),
         attention: !parts[pane_line_field::PANE_ATTENTION].is_empty(),
-        session_name: if agent == AgentType::OpenCode && session_id.is_some() {
+        session_name: if matches!(agent, AgentType::OpenCode | AgentType::Dsh)
+            && session_id.is_some()
+        {
             crate::session::clean_title(&parts[pane_line_field::NAME]).unwrap_or_default()
         } else {
             String::new()

@@ -11,6 +11,8 @@ use super::commands::run_tmux;
 /// / `opencode`). Drives the sidebar's per-row icon.
 pub const PANE_CODEX_ROUTING: &str = "@pane_codex_routing";
 pub const PANE_CODEX_CLIENT_PID: &str = "@pane_codex_client_pid";
+pub const PANE_DSH_RESPONSE: &str = "@pane_dsh_response";
+pub const PANE_DSH_STATE: &str = "@pane_dsh_state";
 pub const PANE_AGENT: &str = "@pane_agent";
 /// Optional human-readable pane label. Currently queried to preserve
 /// the `list-panes` field layout, but not rendered.
@@ -534,6 +536,8 @@ mod tests {
 pub(crate) const AGENT_STATE_KEYS: &[&str] = &[
     PANE_CODEX_ROUTING,
     PANE_CODEX_CLIENT_PID,
+    PANE_DSH_STATE,
+    PANE_DSH_RESPONSE,
     PANE_AGENT,
     PANE_NAME,
     PANE_PROMPT,

@@ -31,4 +31,5 @@ their proposals; unselected alternatives are not backlog commitments.
 | Topic | Document |
 | --- | --- |
 | Codex session account attribution across resumed sessions | [Research and options](2026-10-27-codex-account-attribution-research.md); [implemented runtime subset](../decisions/2026-10-28-codex-runtime-attribution.md) |
+| dsh event surface and sidebar integration options | [Reference](2026-11-11-dsh-integration-reference.md); [pure-plugin feasibility correction](2026-11-11-dsh-plugin-feasibility.md); [implementation plan](2026-11-11-dsh-integration-plan.md); [implemented observer and setup](../dsh-integration.md) |
 | Codex goal turns not reflected in pane state | [Reference](2026-11-20-codex-goal-turn-tracking-reference.md) and [implemented turn admission](../decisions/2026-11-20-codex-goal-turns.md) |

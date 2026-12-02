@@ -1,0 +1,13 @@
+{
+  "$schema": "urn:dsh-std:community-draft:dsh-plugin:0.15",
+  "id": "local.tmux-agent-sidebar.dsh",
+  "name": "tmux-agent-sidebar-dsh",
+  "version": "0.1.0",
+  "manifestVersion": "0.15",
+  "facets": { "host": { "entry": "index.mjs", "apiVersion": "v1alpha1" } },
+  "requires": { "contracts": [{ "apiVersion": "tui.dsh/v1alpha1", "kind": "DecisionEvents" }] },
+  "permissions": [{ "name": "session.input.intercept", "scope": "tui/input" }],
+  "contributes": { "commands": [] },
+  "subscriptions": [],
+  "license": "MIT"
+}

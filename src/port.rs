@@ -151,10 +151,14 @@ pub(crate) fn scan_session_process_snapshot(
                     continue;
                 };
                 let descendant_set = process_snapshot.descendants(&[pane_pid]);
-                if descendant_set
-                    .iter()
-                    .filter_map(|pid| process_snapshot.info_by_pid.get(pid))
-                    .any(|info| process_matches_agent(info, pane.agent.as_str()))
+                // dsh ownership (PID + start time + pane ancestry) was already
+                // validated by the bulk tmux query. Its executable is Node, so
+                // a second name-based classifier would erase a live owner.
+                if pane.agent == crate::tmux::AgentType::Dsh
+                    || descendant_set
+                        .iter()
+                        .filter_map(|pid| process_snapshot.info_by_pid.get(pid))
+                        .any(|info| process_matches_agent(info, pane.agent.as_str()))
                 {
                     live_agent_panes.insert(pane.pane_id.clone());
                 }

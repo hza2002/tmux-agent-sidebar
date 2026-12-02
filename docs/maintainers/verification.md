@@ -132,3 +132,20 @@ client/pane before and after any live verification.
 The report is read-only. It shows ahead/behind counts, committed churn and
 skeleton touchpoints, highest-churn files, and uncommitted production paths. It
 never fetches remotes; fetch explicitly when freshness matters.
+
+## Standalone dsh Smoke
+
+The native dsh installation is needed for the optional installer YAML fixture
+and manual real-TUI smoke. The full verifier uses Node observer fixtures and
+synthetic owners without model or account credentials.
+
+For standalone dsh admission changes, also run with the pinned Node on PATH:
+
+```bash
+python3 tests/dsh_tui_smoke.py --profile ~/.dsh/profiles/dsh-tui
+```
+
+This opt-in smoke copies installed code only and starts the normal TUI launcher
+with only the sidebar observer. It checks first-input selection and a real
+credentialless turn error on a private tmux socket. It never copies account
+state or sends a paid model request.

@@ -1,0 +1,11 @@
+{
+  "name": "tmux-agent-sidebar-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "exports": "./index.mjs",
+  "engines": { "node": ">=24.9.0" },
+  "files": ["index.mjs", "state.mjs", "transport.mjs", "dsh-plugin.json"],
+  "license": "MIT"
+}

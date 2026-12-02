@@ -13,7 +13,7 @@
 ## Features
 
 - **Every pane, one view** 
-  — tracks Claude Code, Codex, OpenCode, and Kimi Code panes across all tmux sessions and windows
+  — tracks Claude Code, Codex, OpenCode, Kimi Code, and dsh-TUI panes across all tmux sessions and windows
 - **Live metadata** 
   — session titles (with prompt/response fallback), tool calls, background shell state, wait reasons, task progress, and subagent trees refresh as the agents work
 - **Worktrees, included** 
@@ -84,6 +84,12 @@ runtime lane.
 
   ```sh
   tmux-agent-sidebar setup kimi
+  ```
+
+- **dsh-TUI** — install the native observer with the Node installation that owns dsh, then restart affected TUIs. See [dsh installation and compatibility](docs/dsh-integration.md).
+
+  ```sh
+  target/release/tmux-agent-sidebar setup dsh --node /absolute/path/to/node
   ```
 
 Full walkthroughs: [Claude Code setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/claude-code/) · [Codex setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/codex/) · [OpenCode setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/opencode/) · [Kimi Code setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/kimi/)

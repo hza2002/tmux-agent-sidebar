@@ -598,3 +598,14 @@ moves selection to its repository header. Screen-to-row mappings are invalidated
 together with header-click line mappings when targets change so queued mouse events cannot activate a different session
 before the next frame. Local repository exceptions are pruned when repositories
 disappear and do not survive a sidebar process restart; the global mode does.
+
+### dsh selected-session snapshots
+
+The in-repository native plugin sends bounded semantic snapshots through
+`hook dsh snapshot`. `@pane_dsh_state` stores the process/start identity,
+activation, revision, binding epoch and last accepted snapshot. It is queried
+in the existing bulk pane read. `@pane_dsh_response` temporarily saves the
+receiver-owned read/review state while a question overlays a completed reply;
+it is not a second session store. Both options clear with agent state.
+The existing bulk process scan includes process start times so a dead/reused
+owner is removed without a per-pane process probe. See [dsh integration](dsh-integration.md).

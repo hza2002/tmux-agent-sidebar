@@ -14,20 +14,56 @@ pub(crate) struct ProcessInfo {
 pub(crate) struct ProcessSnapshot {
     pub(crate) children_of: HashMap<u32, Vec<u32>>,
     pub(crate) info_by_pid: HashMap<u32, ProcessInfo>,
+    pub(crate) starts: HashMap<u32, String>,
 }
 
 impl ProcessSnapshot {
     pub(crate) fn scan() -> Option<Self> {
+        Self::scan_fields("pid=,ppid=,lstart=,comm=,args=")
+    }
+
+    /// Hook ingress needs ancestry/start identity, not every process command line.
+    pub(crate) fn scan_identities() -> Option<Self> {
+        Self::scan_fields("pid=,ppid=,lstart=")
+    }
+
+    fn scan_fields(fields: &str) -> Option<Self> {
         let output = Command::new("ps")
-            .args(["-ww", "-eo", "pid=,ppid=,comm=,args="])
+            .env("LC_ALL", "C")
+            .args(["-ww", "-eo", fields])
             .output()
             .ok()?;
         if !output.status.success() {
             return None;
         }
-        Some(Self::from_ps_output(&String::from_utf8_lossy(
+        Some(Self::from_ps_with_starts(&String::from_utf8_lossy(
             &output.stdout,
         )))
+    }
+
+    pub(crate) fn from_ps_with_starts(output: &str) -> Self {
+        let mut snapshot = Self::from_ps_output("");
+        for line in output.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if fields.len() < 7 {
+                continue;
+            }
+            let (Ok(pid), Ok(ppid)) = (fields[0].parse(), fields[1].parse()) else {
+                continue;
+            };
+            snapshot.starts.insert(pid, fields[2..7].join(" "));
+            snapshot.children_of.entry(ppid).or_default().push(pid);
+            if let Some(comm) = fields.get(7) {
+                snapshot.info_by_pid.insert(
+                    pid,
+                    ProcessInfo {
+                        comm: (*comm).into(),
+                        args: fields[8..].join(" "),
+                    },
+                );
+            }
+        }
+        snapshot
     }
 
     pub(crate) fn from_ps_output(ps_output: &str) -> Self {
@@ -65,6 +101,7 @@ impl ProcessSnapshot {
         Self {
             children_of,
             info_by_pid,
+            starts: HashMap::new(),
         }
     }
 
@@ -154,10 +191,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_start_parser_keeps_existing_process_tree_and_arguments() {
+        let ps = ProcessSnapshot::from_ps_with_starts(
+            "100 1 Wed Nov 11 22:00:01 2026 node node /path with spaces/dsh.js\n101 100 Wed Nov 11 22:00:02 2026 codex codex --no-daemon",
+        );
+        assert_eq!(ps.starts[&100], "Wed Nov 11 22:00:01 2026");
+        assert_eq!(ps.info_by_pid[&100].args, "node /path with spaces/dsh.js");
+        assert!(ps.tree_has_agent(&[100], &AgentType::Codex));
+    }
+
+    #[test]
     fn descendants_walks_process_tree() {
         let snapshot = ProcessSnapshot {
             children_of: HashMap::from([(1, vec![2, 3]), (2, vec![4]), (4, vec![5])]),
             info_by_pid: HashMap::new(),
+            starts: HashMap::new(),
         };
         let seen = snapshot.descendants(&[1]);
         assert!(seen.contains(&1));

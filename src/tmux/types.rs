@@ -1,6 +1,7 @@
 pub const CLAUDE_AGENT: &str = "claude";
 pub const CODEX_AGENT: &str = "codex";
 pub const KIMI_AGENT: &str = "kimi";
+pub const DSH_AGENT: &str = "dsh";
 pub const OPENCODE_AGENT: &str = "opencode";
 pub const WAIT_REASON_RESPONSE_READY: &str = "response_ready";
 pub const WAIT_REASON_RESPONSE_REVIEWING: &str = "response_reviewing";
@@ -117,6 +118,7 @@ pub enum AgentType {
     Codex,
     Kimi,
     OpenCode,
+    Dsh,
     #[allow(dead_code)]
     Unknown,
 }
@@ -145,6 +147,7 @@ impl AgentType {
             CODEX_AGENT => Some(Self::Codex),
             KIMI_AGENT => Some(Self::Kimi),
             OPENCODE_AGENT => Some(Self::OpenCode),
+            DSH_AGENT => Some(Self::Dsh),
             _ => None,
         }
     }
@@ -155,6 +158,7 @@ impl AgentType {
             Self::Codex => CODEX_AGENT,
             Self::Kimi => KIMI_AGENT,
             Self::OpenCode => OPENCODE_AGENT,
+            Self::Dsh => DSH_AGENT,
             Self::Unknown => "unknown",
         }
     }

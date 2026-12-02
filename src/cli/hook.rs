@@ -6,6 +6,7 @@ mod activity;
 #[cfg(test)]
 mod background_tests;
 mod context;
+mod dsh;
 mod handlers;
 mod notifications;
 
@@ -24,6 +25,10 @@ pub(crate) fn cmd_hook(args: &[String]) -> i32 {
 
     if agent_name.is_empty() || event_name.is_empty() {
         return 0;
+    }
+
+    if agent_name == "dsh" {
+        return dsh::dispatch(event_name);
     }
 
     let Some(adapter) = resolve_adapter(agent_name) else {
