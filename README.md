@@ -5,9 +5,9 @@
 <p align="center"><img src="website/src/assets/captures/hero.png" alt="tmux-agent-sidebar hero" /></p>
 
 <p align="center">
-  <a href="https://hiroppy.github.io/tmux-agent-sidebar/">Documentation</a> ·
-  <a href="https://hiroppy.github.io/tmux-agent-sidebar/getting-started/installation/">Getting Started</a> ·
-  <a href="https://hiroppy.github.io/tmux-agent-sidebar/features/agent-pane/">Features</a>
+  <a href="https://hza2002.github.io/tmux-agent-sidebar/">Documentation</a> ·
+  <a href="https://hza2002.github.io/tmux-agent-sidebar/getting-started/installation/">Getting Started</a> ·
+  <a href="https://hza2002.github.io/tmux-agent-sidebar/features/agent-pane/">Features</a>
 </p>
 
 ## Features
@@ -47,15 +47,22 @@ Load the maintained working copy directly from `tmux.conf`:
 run-shell '~/.config/tmux/plugins/tmux-agent-sidebar/tmux-agent-sidebar.tmux'
 ```
 
-Point the local plugin path at this maintained working copy, then build locally:
+Build the binary from the maintained checkout.
 
 ```sh
-mv ~/.config/tmux/plugins/tmux-agent-sidebar \
-  ~/.config/tmux/plugins/tmux-agent-sidebar.previous
-ln -s "$PWD" ~/.config/tmux/plugins/tmux-agent-sidebar
 cargo build --release
-tmux source ~/.config/tmux/tmux.conf
 ```
+
+For a fresh installation, create the plugin link from the checkout root.
+
+```sh
+mkdir -p ~/.config/tmux/plugins
+ln -s "$PWD" ~/.config/tmux/plugins/tmux-agent-sidebar
+```
+
+For an existing installation, verify that the plugin path resolves to the
+intended checkout. Then reload the tmux configuration containing the
+`run-shell` line, for example with `tmux source ~/.config/tmux/tmux.conf`.
 
 The sidebar never checks GitHub Releases or downloads a runtime binary. The
 working copy and `target/release/tmux-agent-sidebar` are the only source and
@@ -92,7 +99,7 @@ runtime lane.
   target/release/tmux-agent-sidebar setup dsh --node /absolute/path/to/node
   ```
 
-Full walkthroughs: [Claude Code setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/claude-code/) · [Codex setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/codex/) · [OpenCode setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/opencode/) · [Kimi Code setup](https://hiroppy.github.io/tmux-agent-sidebar/getting-started/kimi/)
+Full walkthroughs: [Claude Code setup](https://hza2002.github.io/tmux-agent-sidebar/getting-started/claude-code/) · [Codex setup](https://hza2002.github.io/tmux-agent-sidebar/getting-started/codex/) · [OpenCode setup](https://hza2002.github.io/tmux-agent-sidebar/getting-started/opencode/) · [Kimi Code setup](https://hza2002.github.io/tmux-agent-sidebar/getting-started/kimi/)
 
 ### 3. Toggle the sidebar
 
@@ -100,13 +107,13 @@ Full walkthroughs: [Claude Code setup](https://hiroppy.github.io/tmux-agent-side
 
 ## Documentation
 
-The [documentation site](https://hiroppy.github.io/tmux-agent-sidebar/) covers every feature and option:
+The [documentation site](https://hza2002.github.io/tmux-agent-sidebar/) covers every feature and option:
 
-- [Agent pane breakdown](https://hiroppy.github.io/tmux-agent-sidebar/features/agent-pane/)
-- [Worktree lifecycle](https://hiroppy.github.io/tmux-agent-sidebar/features/worktree/)
-- [Activity log](https://hiroppy.github.io/tmux-agent-sidebar/features/activity-log/) · [Git tab](https://hiroppy.github.io/tmux-agent-sidebar/features/git-status/) · [Notifications](https://hiroppy.github.io/tmux-agent-sidebar/features/notifications/)
-- [Agent support matrix](https://hiroppy.github.io/tmux-agent-sidebar/agents/)
-- [Keybindings](https://hiroppy.github.io/tmux-agent-sidebar/reference/keybindings/) · [tmux options](https://hiroppy.github.io/tmux-agent-sidebar/reference/tmux-options/) · [Scripting](https://hiroppy.github.io/tmux-agent-sidebar/reference/scripting/)
+- [Agent pane breakdown](https://hza2002.github.io/tmux-agent-sidebar/features/agent-pane/)
+- [Worktree lifecycle](https://hza2002.github.io/tmux-agent-sidebar/features/worktree/)
+- [Activity log](https://hza2002.github.io/tmux-agent-sidebar/features/activity-log/) · [Git tab](https://hza2002.github.io/tmux-agent-sidebar/features/git-status/) · [Notifications](https://hza2002.github.io/tmux-agent-sidebar/features/notifications/)
+- [Agent support matrix](https://hza2002.github.io/tmux-agent-sidebar/agents/)
+- [Keybindings](https://hza2002.github.io/tmux-agent-sidebar/reference/keybindings/) · [tmux options](https://hza2002.github.io/tmux-agent-sidebar/reference/tmux-options/) · [Scripting](https://hza2002.github.io/tmux-agent-sidebar/reference/scripting/)
 
 ## Maintenance
 

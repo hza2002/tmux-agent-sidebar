@@ -21,14 +21,13 @@ Clone the fork, point the local plugin path at that maintained checkout, and bui
 the release binary locally:
 
 ```sh
-git clone git@github.com:hza2002/tmux-agent-sidebar.git \
-  ~/repo/archives/tmux-agent-sidebar
+git clone https://github.com/hza2002/tmux-agent-sidebar.git \
+  ~/repo/tmux-agent-sidebar
 mkdir -p ~/.config/tmux/plugins
-ln -s ~/repo/archives/tmux-agent-sidebar \
+ln -s ~/repo/tmux-agent-sidebar \
   ~/.config/tmux/plugins/tmux-agent-sidebar
-cd ~/repo/archives/tmux-agent-sidebar
+cd ~/repo/tmux-agent-sidebar
 cargo build --release
-tmux source ~/.config/tmux/tmux.conf
 ```
 
 The launcher and agent hooks use only
@@ -48,7 +47,9 @@ runtime update source.
 
 ## Reload tmux config
 
-After editing `tmux.conf`, press `prefix + r` (or run `tmux source ~/.tmux.conf`) to reload.
+If tmux is already running, reload the file where you added the `run-shell`
+line. Use `tmux source ~/.config/tmux/tmux.conf` or
+`tmux source ~/.tmux.conf`, depending on where you keep your configuration.
 
 ## Next steps
 
@@ -57,3 +58,4 @@ The sidebar receives status updates through agent hooks — continue with the ag
 - [Claude Code setup](/tmux-agent-sidebar/getting-started/claude-code/)
 - [Codex setup](/tmux-agent-sidebar/getting-started/codex/)
 - [OpenCode setup](/tmux-agent-sidebar/getting-started/opencode/)
+- [Kimi Code setup](/tmux-agent-sidebar/getting-started/kimi/)

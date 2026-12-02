@@ -1,23 +1,30 @@
 ---
 title: Codex setup
-description: Wire up the Codex hooks from inside a Codex pane.
+description: Configure Codex hooks for a daemon-backed or in-process tmux pane.
 ---
 
-Codex registers hooks through a one-paste flow driven by the sidebar itself.
+## Daemon-backed Codex
 
-Before Codex will load hooks, enable the feature flag in `~/.codex/config.toml`:
+The shared Codex daemon can run a hook outside the pane displaying its thread.
+Configure the target tmux socket, the daemon control socket, and the thread ID
+in terminal titles. Follow the [daemon setup guide](https://github.com/hza2002/tmux-agent-sidebar/blob/main/docs/codex-daemon-routing.md)
+for the discovery commands, configuration, hook trust, and restart steps.
+
+## In-process Codex
+
+For a TUI launched with `codex --no-daemon`, enable hooks in your Codex home's
+`config.toml`. Add the key to the existing features table if it already exists.
 
 ```toml
 [features]
 hooks = true
 ```
 
-If you already have a `[features]` table, add `hooks = true` under it.
+Generate the hook entries from the local checkout.
 
-## Steps
+```sh
+~/.config/tmux/plugins/tmux-agent-sidebar/target/release/tmux-agent-sidebar setup codex
+```
 
-1. Open a Codex pane in tmux and focus it.
-2. Press `prefix + A` to toggle the sidebar. A red error indicator appears in the top row when required hooks are missing.
-3. Click the indicator, then click `[copy]` next to `codex` in the Notices popup.
-4. Switch back to the Codex pane and paste. Codex runs `tmux-agent-sidebar setup codex` and merges the hooks into `~/.codex/hooks.json`.
-5. Restart Codex after changing `config.toml` so the feature flag takes effect.
+Merge the entries into `hooks.json` in the same Codex home, keeping other
+hooks. Trust the commands in Codex and restart the TUI to load the settings.

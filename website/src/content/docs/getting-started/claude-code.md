@@ -9,18 +9,23 @@ The repository ships as a Claude Code plugin. Once you install and reload the pl
 
 ### Register the marketplace and install
 
-Inside Claude Code:
+Complete the [local installation](/tmux-agent-sidebar/getting-started/installation/) first. Then run these commands inside Claude Code.
 
 ```text
 /plugin marketplace add ~/.config/tmux/plugins/tmux-agent-sidebar
 /plugin install tmux-agent-sidebar@hiroppy
 ```
 
-The `/plugin install` step wires up the Claude Code hooks.
+The local marketplace uses the name `hiroppy`. The installer stages the plugin
+files in Claude Code's cache. The hooks use the release binary from your local
+sidebar checkout.
 
 ### Reload the plugin
 
-Run `/reload-plugins` inside Claude Code (or restart it) to activate them.
+Run `/reload-plugins` inside Claude Code or restart it to activate the hooks.
+After changes to `hooks/hooks.json` or `hook.sh`, run `/plugin update` and reload
+again. For Rust-only changes, rebuild with `cargo build --release` to update the
+binary used by the hooks.
 
 ## Manual setup
 

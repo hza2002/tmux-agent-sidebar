@@ -4,7 +4,7 @@ version = "0.18.0-hza.2"
 edition = "2024"
 license = "MIT"
 description = "A tmux sidebar that monitors AI coding agents across all windows and sessions in real-time"
-repository = "https://github.com/hiroppy/tmux-agent-sidebar"
+repository = "https://github.com/hza2002/tmux-agent-sidebar"
 
 [features]
 # Force-display notices (version, missing hooks, claude plugin) even when

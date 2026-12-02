@@ -3,8 +3,9 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import sitemap from '@astrojs/sitemap';
 
-const SITE = 'https://hiroppy.github.io';
+const SITE = 'https://hza2002.github.io';
 const BASE = '/tmux-agent-sidebar';
+const REPOSITORY = 'https://github.com/hza2002/tmux-agent-sidebar';
 const OG_IMAGE = `${SITE}${BASE}/og-image.png`;
 const DESCRIPTION =
   'tmux-agent-sidebar — one tmux sidebar that tracks every Claude Code, Codex, and OpenCode pane across every session and window. See status, prompts, Git state, activity, and worktrees without switching windows.';
@@ -26,7 +27,7 @@ export default defineConfig({
         {
           icon: 'github',
           label: 'GitHub',
-          href: 'https://github.com/hiroppy/tmux-agent-sidebar',
+          href: REPOSITORY,
         },
         {
           // Starlight's icon enum has no `x` — `twitter` renders the
@@ -37,8 +38,7 @@ export default defineConfig({
         },
       ],
       editLink: {
-        baseUrl:
-          'https://github.com/hiroppy/tmux-agent-sidebar/edit/main/website/',
+        baseUrl: `${REPOSITORY}/edit/main/website/`,
       },
       customCss: ['./src/styles/custom.css'],
       components: {
@@ -78,9 +78,9 @@ export default defineConfig({
             description: DESCRIPTION,
             url: `${SITE}${BASE}/`,
             image: OG_IMAGE,
-            codeRepository: 'https://github.com/hiroppy/tmux-agent-sidebar',
+            codeRepository: REPOSITORY,
             programmingLanguage: 'Rust',
-            license: 'https://github.com/hiroppy/tmux-agent-sidebar/blob/main/LICENSE',
+            license: `${REPOSITORY}/blob/main/LICENSE`,
             offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
             author: {
               '@type': 'Person',
