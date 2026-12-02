@@ -5,9 +5,7 @@ use super::commands::run_tmux;
 // Single source of truth for every `@pane_*` tmux option the sidebar
 // writes or reads. Hooks, the TUI refresh path, and the query layer
 // all go through these constants so a typo can't silently corrupt
-// pane state. Keep `clear_agent_pane_state` in `tmux/query.rs` and
-// `clear_all_meta` in `cli/hook/context/meta.rs` in sync with this
-// list — both sweep the full set on teardown.
+// pane state. Add agent workflow fields to `AGENT_STATE_KEYS` for teardown.
 
 /// Agent name the hooks identified for the pane (`claude` / `codex`
 /// / `opencode`). Drives the sidebar's per-row icon.
@@ -217,6 +215,26 @@ pub fn unset_pane_option(pane: &str, key: &str) {
         return;
     }
     let _ = run_tmux(&["set", "-t", pane, "-p", "-u", key]);
+}
+
+/// Remove agent workflow state with one tmux client. Notification stamps
+/// still deduplicate repeated teardown hooks.
+pub(crate) fn clear_agent_options(pane: &str) {
+    #[cfg(test)]
+    for &key in AGENT_STATE_KEYS {
+        unset_pane_option(pane, key);
+    }
+    #[cfg(not(test))]
+    {
+        let mut args = Vec::with_capacity(AGENT_STATE_KEYS.len() * 8);
+        for &key in AGENT_STATE_KEYS {
+            if !args.is_empty() {
+                args.push(";");
+            }
+            args.extend(["set-option", "-q", "-p", "-t", pane, "-u", key]);
+        }
+        let _ = run_tmux(&args);
+    }
 }
 
 pub fn get_pane_option_value(pane: &str, key: &str) -> String {
@@ -512,3 +530,31 @@ mod tests {
         );
     }
 }
+
+pub(crate) const AGENT_STATE_KEYS: &[&str] = &[
+    PANE_CODEX_ROUTING,
+    PANE_CODEX_CLIENT_PID,
+    PANE_AGENT,
+    PANE_NAME,
+    PANE_PROMPT,
+    PANE_PROMPT_SOURCE,
+    PANE_BG_CMD,
+    PANE_BACKGROUND_TASKS,
+    PANE_BACKGROUND_PERMISSION,
+    PANE_STOPPED_SUBAGENTS,
+    PANE_SUBAGENTS,
+    PANE_CWD,
+    PANE_PERMISSION_MODE,
+    PANE_WORKTREE_NAME,
+    PANE_WORKTREE_BRANCH,
+    PANE_SESSION_ID,
+    PANE_PENDING_SESSION_END,
+    PANE_PENDING_WORKTREE_REMOVE,
+    PANE_STARTED_AT,
+    PANE_WAIT_REASON,
+    PANE_ATTENTION,
+    PANE_STATUS,
+    PANE_STATUS_CHANGED_AT,
+    PANE_TURN_ID,
+    PANE_COMPLETED_TURN_ID,
+];

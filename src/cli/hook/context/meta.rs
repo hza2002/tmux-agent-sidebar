@@ -1,5 +1,4 @@
 use super::location::{pane_writes_allowed, sync_pane_location};
-use super::pending::{PENDING_SESSION_END, PENDING_WORKTREE_REMOVE};
 use crate::event::WorktreeInfo;
 use crate::tmux;
 
@@ -66,12 +65,7 @@ pub(in crate::cli::hook) fn lifecycle_event_allowed(
         return false;
     }
     let completed_turn = tmux::get_pane_option_value(pane, tmux::PANE_COMPLETED_TURN_ID);
-    if (!completed_turn.is_empty() && turn_id.is_none())
-        || turn_id.is_some_and(|id| !completed_turn.is_empty() && id == completed_turn)
-    {
-        return false;
-    }
-    true
+    completed_turn.is_empty() || turn_id.is_some_and(|id| id != completed_turn)
 }
 
 pub(in crate::cli::hook) fn clear_run_state(pane: &str) {
@@ -82,35 +76,6 @@ pub(in crate::cli::hook) fn clear_run_state(pane: &str) {
 /// Check if a prompt is a system-injected message (not a real user prompt).
 pub(in crate::cli::hook) fn is_system_message(s: &str) -> bool {
     s.contains("<task-notification>") || s.contains("<system-reminder>") || s.contains("<task-")
-}
-
-pub(in crate::cli::hook) fn clear_all_meta(pane: &str) {
-    for key in &[
-        tmux::PANE_CODEX_ROUTING,
-        tmux::PANE_CODEX_CLIENT_PID,
-        tmux::PANE_AGENT,
-        tmux::PANE_NAME,
-        tmux::PANE_PROMPT,
-        tmux::PANE_PROMPT_SOURCE,
-        tmux::PANE_BG_CMD,
-        tmux::PANE_BACKGROUND_TASKS,
-        tmux::PANE_BACKGROUND_PERMISSION,
-        tmux::PANE_STOPPED_SUBAGENTS,
-        tmux::PANE_SUBAGENTS,
-        tmux::PANE_CWD,
-        tmux::PANE_PERMISSION_MODE,
-        tmux::PANE_WORKTREE_NAME,
-        tmux::PANE_WORKTREE_BRANCH,
-        tmux::PANE_SESSION_ID,
-        PENDING_SESSION_END,
-        PENDING_WORKTREE_REMOVE,
-        tmux::PANE_STATUS_CHANGED_AT,
-        tmux::PANE_TURN_ID,
-        tmux::PANE_COMPLETED_TURN_ID,
-    ] {
-        tmux::unset_pane_option(pane, key);
-    }
-    clear_run_state(pane);
 }
 
 /// Write a task-reset marker to the activity log so `parse_task_progress`
@@ -297,55 +262,5 @@ mod tests {
 
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_STARTED_AT));
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_WAIT_REASON));
-    }
-
-    #[test]
-    fn clear_all_meta_drops_every_pane_option_we_own() {
-        let _guard = tmux::test_mock::install();
-        let pane = "%CLEAR_ALL";
-        for key in [
-            tmux::PANE_CODEX_ROUTING,
-            tmux::PANE_CODEX_CLIENT_PID,
-            tmux::PANE_AGENT,
-            tmux::PANE_PROMPT,
-            tmux::PANE_PROMPT_SOURCE,
-            tmux::PANE_SUBAGENTS,
-            tmux::PANE_CWD,
-            tmux::PANE_PERMISSION_MODE,
-            tmux::PANE_WORKTREE_NAME,
-            tmux::PANE_WORKTREE_BRANCH,
-            tmux::PANE_SESSION_ID,
-            tmux::PANE_STARTED_AT,
-            tmux::PANE_WAIT_REASON,
-            PENDING_SESSION_END,
-            PENDING_WORKTREE_REMOVE,
-        ] {
-            tmux::test_mock::set(pane, key, "x");
-        }
-
-        clear_all_meta(pane);
-
-        for key in [
-            tmux::PANE_CODEX_ROUTING,
-            tmux::PANE_CODEX_CLIENT_PID,
-            tmux::PANE_AGENT,
-            tmux::PANE_PROMPT,
-            tmux::PANE_PROMPT_SOURCE,
-            tmux::PANE_SUBAGENTS,
-            tmux::PANE_CWD,
-            tmux::PANE_PERMISSION_MODE,
-            tmux::PANE_WORKTREE_NAME,
-            tmux::PANE_WORKTREE_BRANCH,
-            tmux::PANE_SESSION_ID,
-            tmux::PANE_STARTED_AT,
-            tmux::PANE_WAIT_REASON,
-            PENDING_SESSION_END,
-            PENDING_WORKTREE_REMOVE,
-        ] {
-            assert!(
-                !tmux::test_mock::contains(pane, key),
-                "expected {key} cleared"
-            );
-        }
     }
 }

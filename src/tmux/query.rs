@@ -5,12 +5,10 @@ use crate::process::ProcessSnapshot;
 
 use super::commands::run_tmux;
 use super::options::{
-    PANE_AGENT, PANE_ATTENTION, PANE_BACKGROUND_PERMISSION, PANE_BACKGROUND_TASKS, PANE_BG_CMD,
-    PANE_COMPLETED_TURN_ID, PANE_CWD, PANE_NAME, PANE_PENDING_SESSION_END,
-    PANE_PENDING_WORKTREE_REMOVE, PANE_PERMISSION_MODE, PANE_PROMPT, PANE_PROMPT_SOURCE, PANE_ROLE,
-    PANE_SESSION_ID, PANE_STARTED_AT, PANE_STATUS, PANE_STATUS_CHANGED_AT, PANE_STOPPED_SUBAGENTS,
-    PANE_SUBAGENTS, PANE_TURN_ID, PANE_WAIT_REASON, PANE_WORKTREE_BRANCH, PANE_WORKTREE_NAME,
-    unset_pane_option,
+    PANE_AGENT, PANE_ATTENTION, PANE_BACKGROUND_TASKS, PANE_BG_CMD, PANE_COMPLETED_TURN_ID,
+    PANE_CWD, PANE_NAME, PANE_PERMISSION_MODE, PANE_PROMPT, PANE_PROMPT_SOURCE, PANE_ROLE,
+    PANE_SESSION_ID, PANE_STARTED_AT, PANE_STATUS, PANE_STATUS_CHANGED_AT, PANE_SUBAGENTS,
+    PANE_TURN_ID, PANE_WAIT_REASON, PANE_WORKTREE_BRANCH, PANE_WORKTREE_NAME, clear_agent_options,
 };
 use super::types::{
     AgentType, PaneInfo, PaneStatus, PermissionMode, SessionInfo, WindowInfo, WorktreeMetadata,
@@ -120,10 +118,6 @@ fn q(field: &str) -> String {
 }
 
 type SessionMap = indexmap::IndexMap<String, indexmap::IndexMap<String, WindowInfo>>;
-
-/// (window_id, pane_index_in_window, pane_pid, agent) — the minimum info
-/// needed to later retarget a permission-mode update at the right pane.
-type ProbedPidEntry = (String, usize, u32, AgentType);
 
 #[derive(Debug, Clone)]
 struct StaleCodexBinding {
@@ -328,13 +322,7 @@ pub(crate) fn query_sessions_with_process_snapshot() -> Option<(
     for candidate in stale {
         cleanup_stale_codex_binding(&candidate);
     }
-    let (mut sessions_map, probed_pids) =
-        build_session_hierarchy(&all_panes_output, process_snapshot.as_ref());
-    if !probed_pids.is_empty()
-        && let Some(snapshot) = &process_snapshot
-    {
-        resolve_probed_permission_modes(&mut sessions_map, &probed_pids, snapshot);
-    }
+    let sessions_map = build_session_hierarchy(&all_panes_output, process_snapshot.as_ref());
     Some((
         finalize_sessions(sessions_map),
         process_snapshot,
@@ -343,15 +331,12 @@ pub(crate) fn query_sessions_with_process_snapshot() -> Option<(
 }
 
 /// Parse the raw `tmux list-panes` output into an indexed session→window→pane
-/// hierarchy. Also returns every process-probed pane's pid (Codex reports
-/// no permission mode through hooks) so the caller can resolve permission
-/// modes in a single `ps` pass.
+/// hierarchy.
 fn build_session_hierarchy(
     all_panes_output: &str,
     process_snapshot: Option<&ProcessSnapshot>,
-) -> (SessionMap, Vec<ProbedPidEntry>) {
+) -> SessionMap {
     let mut sessions_map: SessionMap = indexmap::IndexMap::new();
-    let mut probed_pids: Vec<ProbedPidEntry> = Vec::new();
     let mut seen_pids: HashSet<u32> = HashSet::new();
 
     for line in all_panes_output.lines() {
@@ -392,48 +377,11 @@ fn build_session_hierarchy(
             });
 
         if let Some(pane) = parse_pane_fields_with_processes(pane_fields, process_snapshot) {
-            // Kimi is excluded from permission probing: its long-running
-            // process (`kimi-code`) drops the CLI flags from argv after
-            // startup, so probing can never observe them (verified live
-            // 2026-09-15). The badge stays unset for Kimi panes.
-            if matches!(pane.agent, AgentType::Codex)
-                && let Some(pid) = pane.pane_pid
-            {
-                probed_pids.push((
-                    window_id.to_string(),
-                    window.panes.len(),
-                    pid,
-                    pane.agent.clone(),
-                ));
-            }
             window.panes.push(pane);
         }
     }
 
-    (sessions_map, probed_pids)
-}
-
-/// Fan out probed permission mode updates to every Codex pane across
-/// every window using the same single process snapshot used for
-/// shell-fallback checks.
-fn resolve_probed_permission_modes(
-    sessions_map: &mut SessionMap,
-    probed_pids: &[ProbedPidEntry],
-    process_snapshot: &ProcessSnapshot,
-) {
-    for windows in sessions_map.values_mut() {
-        for (window_id, window) in windows.iter_mut() {
-            let window_pids: Vec<(usize, u32, AgentType)> = probed_pids
-                .iter()
-                .filter(|(wid, _, _, _)| wid == window_id)
-                .map(|(_, idx, pid, agent)| (*idx, *pid, agent.clone()))
-                .collect();
-            if window_pids.is_empty() {
-                continue;
-            }
-            apply_probed_permission_modes(&mut window.panes, &window_pids, process_snapshot);
-        }
-    }
+    sessions_map
 }
 
 /// Flatten the session→window hierarchy into a `Vec<SessionInfo>`, dropping
@@ -499,12 +447,12 @@ fn parse_pane_fields_with_processes(
     // excluded because their SessionEnd hook drives cleanup instead.
     if matches!(agent, AgentType::Codex | AgentType::OpenCode) && is_shell_command(current_command)
     {
-        let agent_still_alive = pane_pid
-            .and_then(|pid| {
-                process_snapshot.map(|snapshot| snapshot.tree_has_agent(&[pid], &agent))
-            })
-            .unwrap_or(false);
-        if !agent_still_alive {
+        // Hide unverified rows without deleting state if the process scan
+        // failed or did not observe the pane's root process.
+        let pid = pane_pid?;
+        let processes = process_snapshot?;
+        processes.info_by_pid.get(&pid)?;
+        if !processes.tree_has_agent(&[pid], &agent) {
             clear_agent_pane_state(&parts[pane_line_field::PANE_ID]);
             return None;
         }
@@ -518,14 +466,14 @@ fn parse_pane_fields_with_processes(
         parts[pane_line_field::PANE_CURRENT_PATH].to_string()
     };
 
-    // Claude: read permission_mode from hook-set tmux variable.
-    // Codex: no permission_mode in hooks, refined by process probing below.
-    // Kimi / OpenCode: keep the default (Kimi's long-running process drops
-    // the CLI flags from argv, so probing cannot observe its mode).
-    let permission_mode = if agent == AgentType::Claude {
-        PermissionMode::from_label(&parts[pane_line_field::PERMISSION_MODE])
-    } else {
-        PermissionMode::Default
+    // Claude supplies the mode in hooks. Codex exposes it in process arguments.
+    // Kimi drops its CLI flags after startup, so it keeps the default.
+    let permission_mode = match (&agent, pane_pid, process_snapshot) {
+        (AgentType::Claude, _, _) => {
+            PermissionMode::from_label(&parts[pane_line_field::PERMISSION_MODE])
+        }
+        (AgentType::Codex, Some(pid), Some(snapshot)) => probe_codex_permission_mode(pid, snapshot),
+        _ => PermissionMode::Default,
     };
 
     let prompt_source = &parts[pane_line_field::PROMPT_SOURCE];
@@ -588,41 +536,9 @@ fn parse_pane_fields_with_processes(
 /// `pane_id`. Triggered by `parse_pane_fields` when it detects a Codex or
 /// OpenCode pane that has dropped back to the user's shell, since neither
 /// CLI fires a reliable process-exit hook. Claude panes are never routed
-/// here because Claude has its own SessionEnd hook. The set of keys
-/// mirrors `clear_all_meta` + `clear_run_state` + status/attention clears
-/// in `src/cli/hook/context.rs`; keep them in sync when a new `@pane_*`
-/// key is added.
+/// here because Claude has its own SessionEnd hook.
 fn clear_agent_pane_state(pane_id: &str) {
-    const KEYS: &[&str] = &[
-        super::PANE_CODEX_ROUTING,
-        super::PANE_CODEX_CLIENT_PID,
-        PANE_AGENT,
-        PANE_NAME,
-        PANE_PROMPT,
-        PANE_PROMPT_SOURCE,
-        PANE_BG_CMD,
-        PANE_BACKGROUND_TASKS,
-        PANE_BACKGROUND_PERMISSION,
-        PANE_STOPPED_SUBAGENTS,
-        PANE_SUBAGENTS,
-        PANE_CWD,
-        PANE_PERMISSION_MODE,
-        PANE_WORKTREE_NAME,
-        PANE_WORKTREE_BRANCH,
-        PANE_SESSION_ID,
-        PANE_PENDING_SESSION_END,
-        PANE_PENDING_WORKTREE_REMOVE,
-        PANE_STARTED_AT,
-        PANE_WAIT_REASON,
-        PANE_ATTENTION,
-        PANE_STATUS,
-        PANE_STATUS_CHANGED_AT,
-        PANE_TURN_ID,
-        PANE_COMPLETED_TURN_ID,
-    ];
-    for key in KEYS {
-        unset_pane_option(pane_id, key);
-    }
+    clear_agent_options(pane_id);
     let log_path = crate::activity::log_file_path(pane_id);
     let _ = std::fs::remove_file(log_path);
 }
@@ -673,35 +589,18 @@ fn detect_codex_permission_mode(args: &str) -> PermissionMode {
     PermissionMode::Default
 }
 
-fn detect_permission_mode(agent: &AgentType, args: &str) -> PermissionMode {
-    match agent {
-        AgentType::Codex => detect_codex_permission_mode(args),
-        _ => PermissionMode::Default,
-    }
-}
-
-fn apply_probed_permission_modes(
-    panes: &mut [PaneInfo],
-    pids_to_check: &[(usize, u32, AgentType)],
+fn probe_codex_permission_mode(
+    pane_pid: u32,
     process_snapshot: &ProcessSnapshot,
-) {
-    for (idx, pid, agent) in pids_to_check {
-        let descendants = process_snapshot.descendants(&[*pid]);
-        for descendant in descendants {
-            let Some(info) = process_snapshot.info_by_pid.get(&descendant) else {
-                continue;
-            };
-            if !crate::process::process_matches_agent(info, agent.as_str()) {
-                continue;
-            }
-            if let Some(pane) = panes.get_mut(*idx) {
-                pane.permission_mode = detect_permission_mode(agent, &info.args);
-                if pane.permission_mode != PermissionMode::Default {
-                    break;
-                }
-            }
-        }
-    }
+) -> PermissionMode {
+    process_snapshot
+        .descendants(&[pane_pid])
+        .into_iter()
+        .filter_map(|pid| process_snapshot.info_by_pid.get(&pid))
+        .filter(|info| crate::process::process_matches_agent(info, "codex"))
+        .map(|info| detect_codex_permission_mode(&info.args))
+        .find(|mode| *mode != PermissionMode::Default)
+        .unwrap_or(PermissionMode::Default)
 }
 
 /// Sanitize prompt text from tmux variable so it's safe for display.
@@ -842,92 +741,41 @@ mod tests {
         );
     }
 
-    fn test_pane_codex(id: &str) -> PaneInfo {
-        PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
-            status: PaneStatus::Idle,
-            attention: false,
-            agent: AgentType::Codex,
-            path: "/tmp".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
-        }
+    #[test]
+    fn codex_permission_probe_follows_shell_wrappers_and_path_commands() {
+        let snapshot = ProcessSnapshot::from_ps_output(
+            "101 1 bash /bin/bash\n102 101 sh -c wrapper\n103 102 /opt/bin/codex /opt/bin/codex --yolo\n",
+        );
+
+        assert_eq!(
+            probe_codex_permission_mode(101, &snapshot),
+            PermissionMode::BypassPermissions
+        );
     }
 
     #[test]
-    fn apply_probed_permission_modes_from_ps() {
-        let mut panes = vec![test_pane_codex("%1")];
-        let pids = vec![(0, 101, AgentType::Codex)];
-        let ps_out = "101 1 bash /bin/bash\n102 101 codex /bin/codex --full-auto\n";
-        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
+    fn hierarchy_probes_permissions_only_for_the_matching_codex_pane() {
+        let codex_line = make_full_pane_line("primary", 101).replace("|opencode|", "|codex|");
+        // Linked windows share a window ID. A missing PID bypasses deduplication.
+        let kimi_line = make_full_pane_line("linked", 0).replace("|opencode|", "|kimi|");
+        let snapshot = ProcessSnapshot::from_ps_output(
+            "101 1 bash /bin/bash\n102 101 node node --yolo\n103 101 codex codex --full-auto\n",
+        );
 
-        apply_probed_permission_modes(&mut panes, &pids, &snapshot);
-        assert_eq!(panes[0].permission_mode, PermissionMode::Auto);
-    }
+        let sessions = finalize_sessions(build_session_hierarchy(
+            &format!("{codex_line}\n{kimi_line}"),
+            Some(&snapshot),
+        ));
 
-    #[test]
-    fn apply_probed_permission_modes_follows_shell_wrappers() {
-        let mut panes = vec![test_pane_codex("%1")];
-        let pids = vec![(0, 101, AgentType::Codex)];
-        let ps_out = "101 1 bash /bin/bash\n102 101 sh -c wrapper\n103 102 codex /usr/local/bin/codex --yolo\n";
-        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
-
-        apply_probed_permission_modes(&mut panes, &pids, &snapshot);
-        assert_eq!(panes[0].permission_mode, PermissionMode::BypassPermissions);
-    }
-
-    #[test]
-    fn apply_probed_permission_modes_matches_path_comm() {
-        let mut panes = vec![test_pane_codex("%1")];
-        let pids = vec![(0, 101, AgentType::Codex)];
-        let ps_out = "101 1 /bin/zsh /bin/zsh\n102 101 /opt/homebrew/bin/codex /opt/homebrew/bin/codex --full-auto\n";
-        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
-
-        apply_probed_permission_modes(&mut panes, &pids, &snapshot);
-        assert_eq!(panes[0].permission_mode, PermissionMode::Auto);
-    }
-
-    #[test]
-    fn apply_probed_permission_modes_kimi_stays_default() {
-        // Kimi is not probed: its long-running `kimi-code` process drops
-        // the CLI flags from argv after startup (verified live 2026-09-15),
-        // so a mode read from process args would always be wrong anyway.
-        let mut panes = vec![PaneInfo {
-            agent: AgentType::Kimi,
-            ..test_pane_codex("%1")
-        }];
-        let pids = vec![(0, 101, AgentType::Kimi)];
-        let ps_out = "101 1 zsh -zsh\n102 101 kimi-code kimi-code --yolo\n";
-        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
-
-        apply_probed_permission_modes(&mut panes, &pids, &snapshot);
-        assert_eq!(panes[0].permission_mode, PermissionMode::Default);
-    }
-
-    #[test]
-    fn apply_probed_permission_modes_ignores_other_agent_processes() {
-        // A codex pane must not pick up modes from an unrelated descendant.
-        let mut panes = vec![test_pane_codex("%1")];
-        let pids = vec![(0, 101, AgentType::Codex)];
-        let ps_out = "101 1 zsh /bin/zsh\n102 101 node /usr/bin/node server.js\n";
-        let snapshot = ProcessSnapshot::from_ps_output(ps_out);
-
-        apply_probed_permission_modes(&mut panes, &pids, &snapshot);
-        assert_eq!(panes[0].permission_mode, PermissionMode::Default);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(
+            sessions[0].windows[0].panes[0].permission_mode,
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            sessions[1].windows[0].panes[0].permission_mode,
+            PermissionMode::Default
+        );
     }
 
     #[test]
@@ -1366,7 +1214,38 @@ mod tests {
     }
 
     #[test]
-    fn parse_pane_line_wipes_stale_state_for_codex_shell_pane() {
+    fn shell_fallback_preserves_state_without_process_evidence() {
+        let _guard = test_mock::install();
+        let pane = "%UNVERIFIED_SHELL";
+        test_mock::set(pane, PANE_AGENT, "codex");
+        let log = crate::activity::log_file_path(pane);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "1234|Bash|pytest\n").unwrap();
+
+        let mut fields = full_fields();
+        fields[pane_line_field::PANE_ID] = pane;
+        fields[pane_line_field::AGENT] = "codex";
+        fields[pane_line_field::PANE_CURRENT_COMMAND] = "zsh";
+        fields[pane_line_field::PANE_PID] = "123";
+        let unrelated = process_snapshot("100 1 zsh zsh\n");
+        assert!(parse_pane_fields_with_processes(&field_strings(&fields), None).is_none());
+        assert!(
+            parse_pane_fields_with_processes(&field_strings(&fields), Some(&unrelated)).is_none()
+        );
+        fields[pane_line_field::PANE_PID] = "";
+        assert!(
+            parse_pane_fields_with_processes(&field_strings(&fields), Some(&unrelated)).is_none()
+        );
+
+        let agent = test_mock::get(pane, PANE_AGENT);
+        let content = std::fs::read_to_string(&log);
+        let _ = std::fs::remove_file(log);
+        assert_eq!(agent.as_deref(), Some("codex"));
+        assert_eq!(content.unwrap(), "1234|Bash|pytest\n");
+    }
+
+    #[test]
+    fn shell_fallback_wipes_stale_state_for_codex_shell_pane() {
         // Codex shares the same shell-fallback sweep path as OpenCode —
         // neither fires a reliable process-exit hook, so the Rust poller
         // must clear @pane_* keys and the activity log when the pane
@@ -1388,9 +1267,11 @@ mod tests {
         fields[pane_line_field::PANE_ID] = pane;
         fields[pane_line_field::AGENT] = "codex";
         fields[pane_line_field::PANE_CURRENT_COMMAND] = "zsh";
-        let line = make_pane_line(&fields);
-
-        assert!(parse_pane_line(&line).is_none());
+        fields[pane_line_field::PANE_PID] = "100";
+        let snapshot = process_snapshot("100 1 zsh zsh\n");
+        assert!(
+            parse_pane_fields_with_processes(&field_strings(&fields), Some(&snapshot)).is_none()
+        );
         for key in &[
             PANE_AGENT,
             PANE_PROMPT,
@@ -1412,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_pane_line_wipes_stale_state_for_opencode_shell_pane() {
+    fn shell_fallback_wipes_stale_state_for_opencode_shell_pane() {
         // When an OpenCode pane falls back to the user's shell, the Rust
         // polling side owns teardown because OpenCode has no reliable
         // process-exit hook. The detector must unset every @pane_* key it
@@ -1435,9 +1316,11 @@ mod tests {
         fields[pane_line_field::PANE_ID] = pane;
         fields[pane_line_field::AGENT] = "opencode";
         fields[pane_line_field::PANE_CURRENT_COMMAND] = "fish";
-        let line = make_pane_line(&fields);
-
-        assert!(parse_pane_line(&line).is_none());
+        fields[pane_line_field::PANE_PID] = "100";
+        let snapshot = process_snapshot("100 1 fish fish\n");
+        assert!(
+            parse_pane_fields_with_processes(&field_strings(&fields), Some(&snapshot)).is_none()
+        );
         for key in &[
             PANE_AGENT,
             PANE_PROMPT,
@@ -1584,7 +1467,7 @@ mod tests {
         let line_d = make_full_pane_line("grouped", 0);
 
         let input = format!("{line_a}\n{line_b}\n{line_c}\n{line_d}");
-        let (sessions_map, _) = build_session_hierarchy(&input, None);
+        let sessions_map = build_session_hierarchy(&input, None);
         let sessions = finalize_sessions(sessions_map);
 
         // Should produce two sessions: "primary" and "grouped"
@@ -1626,7 +1509,7 @@ mod tests {
         let mut fields: Vec<&str> = line.split('|').collect();
         fields[13] = "sidebar-slot";
 
-        let (sessions, _) = build_session_hierarchy(&fields.join("|"), None);
+        let sessions = build_session_hierarchy(&fields.join("|"), None);
         let sessions = finalize_sessions(sessions);
 
         assert!(sessions.is_empty());

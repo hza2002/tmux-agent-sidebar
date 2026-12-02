@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::process::Command;
+use std::process::{Command, Output};
 
-use crate::process::{ProcessSnapshot, command_basename};
+use crate::process::{ProcessSnapshot, command_basename, process_matches_agent};
 use crate::tmux::SessionInfo;
 
 #[derive(Debug, Default, Clone)]
@@ -11,13 +11,18 @@ pub struct PaneProcessSnapshot {
     pub live_agent_panes: HashSet<String>,
 }
 
-fn run_command(cmd: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(cmd).args(args).output().ok()?;
+fn listening_ports(output: &Output) -> Option<Vec<(u32, u16)>> {
     if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        None
+        return Some(parse_lsof_listening_ports(&String::from_utf8_lossy(
+            &output.stdout,
+        )));
     }
+    // lsof returns 1 without output when the selection matches no files.
+    // Keep the previous snapshot on errors or partial reads.
+    if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
+        return Some(Vec::new());
+    }
+    None
 }
 
 fn parse_pane_pids(sessions: &[SessionInfo]) -> HashMap<String, u32> {
@@ -41,12 +46,14 @@ fn is_shell_command(basename: &str) -> bool {
     )
 }
 
-fn best_command_for_pane(pane_pid: u32, process_snapshot: &ProcessSnapshot) -> Option<String> {
-    let descendants = process_snapshot.descendants(&[pane_pid]);
+fn best_command_for_pane(
+    descendants: &HashSet<u32>,
+    process_snapshot: &ProcessSnapshot,
+) -> Option<String> {
     let mut leaf_candidates: Vec<(usize, String)> = Vec::new();
     let mut fallback_candidates: Vec<(usize, String)> = Vec::new();
 
-    for pid in descendants {
+    for &pid in descendants {
         let Some(info) = process_snapshot.info_by_pid.get(&pid) else {
             continue;
         };
@@ -144,10 +151,14 @@ pub(crate) fn scan_session_process_snapshot(
                     continue;
                 };
                 let descendant_set = process_snapshot.descendants(&[pane_pid]);
-                if process_snapshot.tree_has_agent(&[pane_pid], &pane.agent) {
+                if descendant_set
+                    .iter()
+                    .filter_map(|pid| process_snapshot.info_by_pid.get(pid))
+                    .any(|info| process_matches_agent(info, pane.agent.as_str()))
+                {
                     live_agent_panes.insert(pane.pane_id.clone());
                 }
-                if let Some(command) = best_command_for_pane(pane_pid, process_snapshot) {
+                if let Some(command) = best_command_for_pane(&descendant_set, process_snapshot) {
                     command_by_pane.insert(pane.pane_id.clone(), command);
                 }
                 for pid in descendant_set {
@@ -160,8 +171,11 @@ pub(crate) fn scan_session_process_snapshot(
         }
     }
 
-    let lsof_output = run_command("lsof", &["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pn"])?;
-    let listening = parse_lsof_listening_ports(&lsof_output);
+    let output = Command::new("lsof")
+        .args(["-iTCP", "-sTCP:LISTEN", "-nP", "-F", "pn"])
+        .output()
+        .ok()?;
+    let listening = listening_ports(&output)?;
 
     let mut ports_by_pane: HashMap<String, BTreeSet<u16>> = HashMap::new();
     for (pid, port) in listening {
@@ -215,12 +229,35 @@ mod tests {
     }
 
     #[test]
+    fn lsof_distinguishes_no_matches_from_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let mut output = Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(listening_ports(&output), Some(Vec::new()));
+
+        output.stderr = b"lsof: cannot read process information".to_vec();
+        assert_eq!(listening_ports(&output), None);
+
+        output.stderr.clear();
+        output.stdout = b"p123\nn*:3000\n".to_vec();
+        assert_eq!(listening_ports(&output), None);
+
+        output.status = ExitStatus::from_raw(0);
+        assert_eq!(listening_ports(&output), Some(vec![(123, 3000)]));
+    }
+
+    #[test]
     fn best_command_for_pane_prefers_leaf_non_shell_command() {
         let snapshot = ProcessSnapshot::from_ps_output(
             "10 1 zsh zsh\n11 10 node /usr/bin/node /tmp/server.js --port 3000\n12 10 git /usr/bin/git status\n",
         );
 
-        let command = best_command_for_pane(10, &snapshot).unwrap();
+        let command = best_command_for_pane(&snapshot.descendants(&[10]), &snapshot).unwrap();
         assert_eq!(command, "/usr/bin/node /tmp/server.js --port 3000");
     }
 }

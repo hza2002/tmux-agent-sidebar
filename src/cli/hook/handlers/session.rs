@@ -243,19 +243,18 @@ mod tests {
     fn on_session_end_clears_state_when_no_subagents() {
         let _guard = tmux::test_mock::install();
         let pane = "%LONE_END";
-        tmux::test_mock::set(pane, tmux::PANE_AGENT, "claude");
-        tmux::test_mock::set(pane, tmux::PANE_CWD, "/repo");
-        tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
+        for &key in tmux::AGENT_STATE_KEYS {
+            tmux::test_mock::set(pane, key, "old");
+        }
+        // SessionEnd only tears down an uncontested parent pane.
+        tmux::unset_pane_option(pane, tmux::PANE_SUBAGENTS);
 
         let exit = on_session_end(pane, "claude", "", &default_notifications());
 
         assert_eq!(exit, 0);
-        assert!(
-            !tmux::test_mock::contains(pane, tmux::PANE_AGENT),
-            "lone SessionEnd should clear @pane_agent"
-        );
-        assert!(!tmux::test_mock::contains(pane, tmux::PANE_CWD));
-        assert!(!tmux::test_mock::contains(pane, tmux::PANE_STATUS));
+        for &key in tmux::AGENT_STATE_KEYS {
+            assert!(!tmux::test_mock::contains(pane, key), "{key} was retained");
+        }
     }
 
     #[test]

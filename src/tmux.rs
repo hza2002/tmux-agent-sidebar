@@ -8,6 +8,9 @@ pub use commands::{
     display_message, kill_window, new_window, pane_session_name, run_tmux, run_tmux_capture,
     select_pane, send_command, set_window_option,
 };
+#[cfg(test)]
+pub(crate) use options::AGENT_STATE_KEYS;
+pub(crate) use options::clear_agent_options;
 pub use options::{
     BG_CMD_PLACEHOLDER, PANE_AGENT, PANE_ATTENTION, PANE_BACKGROUND_PERMISSION,
     PANE_BACKGROUND_TASKS, PANE_BG_CMD, PANE_CODEX_CLIENT_PID, PANE_CODEX_ROUTING,

@@ -105,7 +105,8 @@ Invariants:
   provenance; daemon inventory never supplies workflow state;
 - activity storage shares server identity with serialization;
 - session and turn identifiers reject stale or duplicate completion events;
-- teardown clears every owned pane option;
+- teardown clears the shared `tmux::AGENT_STATE_KEYS` workflow options in one
+  tmux command batch and retains notification stamps for deduplication;
 - adapter-specific payload details do not leak into handlers;
 - notifications do not define workflow state independently.
 
