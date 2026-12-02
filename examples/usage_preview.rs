@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         cost_cny: 1.47,
         unpriced: false,
+        ..Default::default()
     });
     state.usage.cycle.lock().unwrap().end = end;
     let total = Total {
@@ -91,6 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     state.usage.codex_all = Some(snapshot.clone());
     state.usage.codex_account = Some(snapshot);
+    if mode == "dsh-partial" {
+        // The provider returned its total without a complete cache split.
+        let spend = state.usage.snapshot.as_mut().unwrap();
+        spend.additional_tokens = 80;
+        spend.incomplete_cache = true;
+        spend.unpriced = true;
+    }
     if mode == "error" {
         state.apply_quota_result(tmux_agent_sidebar::quota::QuotaFetchResult {
             codex_started_at: tmux_agent_sidebar::time::now_epoch_millis(),

@@ -1,0 +1,16 @@
+{"type":"session","version":4,"id":"native-dsh-usage-fixture","createdAt":1789659000147,"cwd":"/fixtures/dsh-usage","isSeeded":false,"delegationDepth":0}
+{"type":"turn/start","data":{"turn":1},"seq":0,"time":1789659000147}
+{"type":"step/start","data":{"turn":1,"step":0},"seq":1,"time":1789659000147}
+{"type":"request/context","data":{"provider":"deepseek-official","model":"deepseek-flash"},"seq":2,"time":1789659000147}
+{"type":"assistant/attempt","data":{"turn":1,"step":0,"stream":[{"type":"chunk","chunk":{"type":"usage","usage":{"inputTokens":100,"cacheReadTokens":80,"cacheWriteTokens":0,"outputTokens":20,"reasoningTokens":5,"totalTokens":200}}}]},"seq":3,"time":1789659000147}
+{"type":"llm/retry","data":{"turn":1,"step":0,"provider":"deepseek-official","retryId":"test-retry","retry":1,"mode":"normal","policyKey":"fixture","maxRetries":1,"delayMs":0,"failure":{"kind":"provider"}},"seq":4,"time":1789659000147}
+{"type":"llm/retry-started","data":{"turn":1,"step":0,"retryId":"test-retry","retry":1},"seq":5,"time":1789659000147}
+{"type":"assistant/message","data":{"turn":1,"step":0,"message":{"role":"assistant","source":{"provider":"deepseek-official","model":"deepseek-flash"},"content":[{"type":"text","text":"fixture response, do not retain"}]},"usage":{"inputTokens":200,"cacheReadTokens":300,"cacheWriteTokens":0,"outputTokens":50,"reasoningTokens":7,"totalTokens":550},"stream":[]},"seq":6,"time":1789659000147}
+{"type":"step/end","data":{"turn":1,"step":0},"seq":7,"time":1789659000147}
+{"type":"turn/end","data":{"turn":1,"reason":{"kind":"completed"}},"seq":8,"time":1789659000147}
+{"type":"turn/start","data":{"turn":2},"seq":9,"time":1789659000147}
+{"type":"step/start","data":{"turn":2,"step":0},"seq":10,"time":1789659000147}
+{"type":"request/context","data":{"provider":"deepseek-account","model":"deepseek-v4-pro"},"seq":11,"time":1789659000147}
+{"type":"assistant/message","data":{"turn":2,"step":0,"message":{"role":"assistant","source":{"provider":"deepseek-account","model":"deepseek-v4-pro"},"content":[{"type":"text","text":"fixture response, do not retain"}]},"usage":{"inputTokens":130,"cacheReadTokens":40,"cacheWriteTokens":0,"outputTokens":10,"reasoningTokens":1,"totalTokens":180},"stream":[]},"seq":12,"time":1789659000147}
+{"type":"step/end","data":{"turn":2,"step":0},"seq":13,"time":1789659000147}
+{"type":"turn/end","data":{"turn":2,"reason":{"kind":"completed"}},"seq":14,"time":1789659000147}

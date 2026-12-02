@@ -1,14 +1,19 @@
 //! Durable, local metering history. All source/database work stays in the usage worker.
+mod activity_relay;
 mod diagnostics;
+mod dsh_event;
+mod dsh_file;
+mod dsh_inventory;
 mod evidence;
 mod hot;
+mod schedule;
 pub(crate) mod store;
 
 use super::{Source, Update, Window, metering};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -174,6 +179,14 @@ fn stamp(metadata: &fs::Metadata) -> (u64, u64, i64, i64, u64) {
         metadata.len(),
     )
 }
+
+fn open_source(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
 fn fingerprint(file: &mut File, start: u64, len: usize) -> Result<u64, String> {
     file.seek(SeekFrom::Start(start))
         .map_err(|e| e.to_string())?;
@@ -191,12 +204,12 @@ struct SourceFile {
     path: PathBuf,
     modified: i64,
 }
-fn inventory(roots: &[(Source, PathBuf)]) -> (Vec<SourceFile>, Vec<String>) {
+fn inventory(roots: &[(Source, PathBuf)]) -> (Vec<(SourceFile, schedule::Stamp)>, Vec<String>) {
     fn walk(
         source: Source,
         path: &Path,
         depth: usize,
-        out: &mut Vec<SourceFile>,
+        out: &mut Vec<(SourceFile, schedule::Stamp)>,
         errors: &mut Vec<String>,
     ) {
         if depth > 32 {
@@ -247,11 +260,14 @@ fn inventory(roots: &[(Source, PathBuf)]) -> (Vec<SourceFile>, Vec<String>) {
             if meta.is_dir() {
                 walk(source, &path, depth + 1, out, errors);
             } else if meta.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
-                out.push(SourceFile {
-                    source,
-                    path,
-                    modified: meta.mtime(),
-                });
+                out.push((
+                    SourceFile {
+                        source,
+                        path,
+                        modified: meta.mtime(),
+                    },
+                    stamp(&meta),
+                ));
             }
         }
     }
@@ -265,9 +281,9 @@ fn inventory(roots: &[(Source, PathBuf)]) -> (Vec<SourceFile>, Vec<String>) {
         }
         walk(*source, root, 0, &mut files, &mut errors);
     }
-    files.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
+    files.sort_by(|(a, a_stamp), (b, b_stamp)| {
+        (b_stamp.2, b_stamp.3)
+            .cmp(&(a_stamp.2, a_stamp.3))
             .then_with(|| a.path.cmp(&b.path))
     });
     (files, errors)
@@ -379,9 +395,12 @@ impl QuotaCandidates {
 }
 
 fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String> {
-    let mut file = File::open(&source.path)
-        .map_err(|e| format!("Cannot read source {}: {}", source.path.display(), e.kind()))?;
-    let current = stamp(&file.metadata().map_err(|e| e.to_string())?);
+    let metadata = fs::symlink_metadata(&source.path)
+        .map_err(|e| format!("Cannot stat source {}: {}", source.path.display(), e.kind()))?;
+    if !metadata.is_file() {
+        return Err("Invalid usage source artifact".into());
+    }
+    let current = stamp(&metadata);
     let previous = store.checkpoint(&source.path)?;
     let expected = previous.as_ref().map(|p| (p.generation, p.offset));
     let mut checkpoint = previous.clone().unwrap_or(store::FileCheckpoint {
@@ -401,6 +420,11 @@ fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String>
     {
         store.resolve_issues(&source.path.to_string_lossy(), "source_read")?;
         return Ok(true);
+    }
+    let mut file = open_source(&source.path)
+        .map_err(|e| format!("Cannot read source {}: {}", source.path.display(), e.kind()))?;
+    if stamp(&file.metadata().map_err(|e| e.to_string())?) != current {
+        return Err("Source changed while opening; will retry".into());
     }
     let append = previous.is_some()
         && checkpoint.extractor_version == EXTRACTOR_VERSION
@@ -485,7 +509,7 @@ fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String>
     let mut file = reader.into_inner();
     let after = stamp(&file.metadata().map_err(|e| e.to_string())?);
     // Appending during a batch is normal, but a replacement/truncation is not.
-    let path_stamp = stamp(&fs::metadata(&source.path).map_err(|e| e.to_string())?);
+    let path_stamp = stamp(&fs::symlink_metadata(&source.path).map_err(|e| e.to_string())?);
     if after.0 != current.0
         || after.1 != current.1
         || path_stamp.0 != current.0
@@ -522,9 +546,10 @@ fn snapshot(
     let incomplete = health.notice.is_some() || health.importing;
     let mut codex_all = metering::empty_snapshot(now, cycle, incomplete);
     let mut codex_account = metering::empty_snapshot(now, cycle, incomplete);
-    let start = Window::ALL
+    let windows = Window::ALL.map(|w| (w.code() as usize, w.start(now)));
+    let start = windows
         .iter()
-        .map(|w| w.start(now))
+        .map(|&(_, start)| start)
         .min()
         .unwrap_or(now)
         .min(codex_all.cycle.as_ref().map_or(now, |s| s.start));
@@ -537,9 +562,8 @@ fn snapshot(
                 metering::add_record(&mut codex_account, &r);
             }
         } else {
-            for w in Window::ALL {
-                let i = w.code() as usize;
-                if r.ts >= w.start(now) {
+            for (i, start) in windows {
+                if r.ts >= start {
                     costs[i] = costs[i].saturating_add(super::add_record(&mut spends[i], &r));
                 }
             }
@@ -686,6 +710,9 @@ fn enqueue_hot(
             continue;
         }
         if urgent.len() == hot::MAX_FILES {
+            if !queue.iter().any(|pending| pending.path == file.path) {
+                queue.push_back(file);
+            }
             continue;
         }
         queue.retain(|pending| pending.path != file.path);
@@ -693,9 +720,105 @@ fn enqueue_hot(
     }
 }
 
+#[derive(Default)]
+struct DshLane {
+    queue: VecDeque<SourceFile>,
+    decoder: dsh_file::ActiveScan,
+}
+
+#[derive(Default)]
+struct DshQueues {
+    live: DshLane,
+    backfill: DshLane,
+}
+
+impl DshQueues {
+    fn is_empty(&self) -> bool {
+        self.live.queue.is_empty() && self.backfill.queue.is_empty()
+    }
+
+    fn retain_known(&mut self, scheduler: &schedule::Scheduler) {
+        for lane in [&mut self.live, &mut self.backfill] {
+            if lane
+                .queue
+                .front()
+                .is_some_and(|file| !scheduler.tracks(&file.path))
+            {
+                lane.decoder = dsh_file::ActiveScan::default();
+            }
+            lane.queue.retain(|file| scheduler.tracks(&file.path));
+        }
+    }
+
+    fn enqueue(&mut self, files: Vec<SourceFile>, scheduler: &mut schedule::Scheduler, live: bool) {
+        if !live {
+            let pending: std::collections::HashSet<_> = self
+                .live
+                .queue
+                .iter()
+                .chain(&self.backfill.queue)
+                .map(|file| &file.path)
+                .collect();
+            let fresh: Vec<_> = files
+                .into_iter()
+                .filter(|file| {
+                    if self.live.decoder.holds(&file.path)
+                        || self.backfill.decoder.holds(&file.path)
+                    {
+                        scheduler.retry(file);
+                    }
+                    !pending.contains(&file.path)
+                })
+                .collect();
+            self.backfill.queue.extend(fresh);
+            return;
+        }
+        for file in files {
+            if self.live.decoder.holds(&file.path) || self.backfill.decoder.holds(&file.path) {
+                // An open decoder is pinned to an earlier file size. Keep the
+                // new stamp discoverable until that snapshot is done.
+                scheduler.retry(&file);
+                continue;
+            }
+            if self
+                .live
+                .queue
+                .iter()
+                .any(|existing| existing.path == file.path)
+            {
+                continue;
+            }
+            if let Some(index) = self
+                .backfill
+                .queue
+                .iter()
+                .position(|queued| queued.path == file.path)
+            {
+                self.backfill.queue.remove(index);
+            }
+            self.live.queue.push_back(file);
+        }
+    }
+
+    fn scan(
+        &mut self,
+        db: &store::Store,
+        scheduler: &mut schedule::Scheduler,
+        budget: Duration,
+    ) -> Result<(), String> {
+        // A large frame or seeded prepass can run without a restart boundary.
+        // Keep one decoder in each lane and service both on every worker pass.
+        for lane in [&mut self.live, &mut self.backfill] {
+            scan_dsh_queue(db, &mut lane.queue, &mut lane.decoder, scheduler, budget)?;
+        }
+        Ok(())
+    }
+}
+
 fn scan_queue(
     db: &store::Store,
     queue: &mut VecDeque<SourceFile>,
+    scheduler: &mut schedule::Scheduler,
     budget: Duration,
 ) -> Result<(), String> {
     let began = Instant::now();
@@ -703,15 +826,81 @@ fn scan_queue(
         match scan_batch(db, &file) {
             Ok(false) => queue.push_back(file),
             Ok(true) => {}
-            Err(message) => db.record_issue(&store::StoreIssue {
-                category: "source_read".into(),
-                message,
-                path: Some(file.path.to_string_lossy().into_owned()),
-                offset: None,
-            })?,
+            Err(message) => {
+                scheduler.retry(&file);
+                db.record_issue(&store::StoreIssue {
+                    category: "source_read".into(),
+                    message,
+                    path: Some(file.path.to_string_lossy().into_owned()),
+                    offset: None,
+                })?;
+            }
         }
         if began.elapsed() >= budget {
             break;
+        }
+    }
+    Ok(())
+}
+
+fn scan_dsh_queue(
+    db: &store::Store,
+    queue: &mut VecDeque<SourceFile>,
+    active: &mut dsh_file::ActiveScan,
+    scheduler: &mut schedule::Scheduler,
+    budget: Duration,
+) -> Result<(), String> {
+    let began = Instant::now();
+    while let Some(file) = queue.pop_front() {
+        match dsh_file::scan_batch(db, &file.path, active) {
+            Ok(false) => {
+                if queue.is_empty() || !active.yield_at_checkpoint() {
+                    queue.push_front(file);
+                    break;
+                }
+                queue.push_back(file);
+            }
+            Ok(true) => {}
+            Err(message) => {
+                *active = dsh_file::ActiveScan::default();
+                scheduler.retry(&file);
+                db.record_issue(&store::StoreIssue {
+                    category: "source_read".into(),
+                    message,
+                    path: Some(file.path.to_string_lossy().into_owned()),
+                    offset: None,
+                })?;
+            }
+        }
+        if began.elapsed() >= budget {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn check_roots(
+    db: &store::Store,
+    roots: &[(Source, PathBuf)],
+    errors: &mut Vec<String>,
+    discovered_dsh_files: bool,
+) -> Result<(), String> {
+    for (source, root) in roots {
+        let key = format!("root_seen:{}", root.display());
+        let present = if *source == Source::Dsh {
+            fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        } else {
+            root.is_dir()
+        };
+        if present {
+            if (*source != Source::Dsh || discovered_dsh_files) && db.get_meta(&key)?.is_none() {
+                db.set_meta(&key, "1")?;
+            }
+        } else if db.get_meta(&key)?.is_some() {
+            errors.push(format!(
+                "Previously imported root unavailable: {}",
+                root.display()
+            ));
         }
     }
     Ok(())
@@ -728,7 +917,7 @@ fn finish_inventory(
         db.set_meta("importing", "0")?;
         db.set_meta("inventory_complete", "1")?;
     }
-    if discovered || had_backlog {
+    if discovered {
         db.set_meta(
             "inventory_errors",
             &serde_json::to_string(errors).unwrap_or_default(),
@@ -741,6 +930,7 @@ pub(super) fn run(
     tx: &Sender<Update>,
     force: &AtomicBool,
     cycle: &std::sync::Mutex<super::QuotaCycle>,
+    activity: &super::activity::ActivityMailbox,
 ) {
     let path = database_path();
     let log = diagnostic_path();
@@ -753,30 +943,44 @@ pub(super) fn run(
             .collect::<Vec<_>>(),
     )
     .unwrap_or_default();
+    let codex_live_root = roots
+        .iter()
+        .find(|(source, path)| *source == Source::Codex && path.ends_with("sessions"))
+        .map(|(_, path)| path.as_path());
     let mut store: Option<store::Store> = None;
     let mut owner = false;
-    let mut queue = VecDeque::new();
-    let mut urgent = VecDeque::new();
-    let mut scan_errors = Vec::new();
-    let mut last_inventory = Instant::now() - super::REFRESH_INTERVAL;
+    let mut warm_publish_pending = false;
+    let mut queue = VecDeque::<SourceFile>::new();
+    let mut urgent = VecDeque::<SourceFile>::new();
+    let mut dsh_queue = DshQueues::default();
+    let mut scheduler = schedule::Scheduler::default();
+    let mut relay = activity_relay::Relay::default();
+    let mut scan_errors = std::collections::HashMap::<Source, Vec<String>>::new();
     let mut last_publish = Instant::now() - Duration::from_secs(1);
-    let mut pending_refresh = false;
     let mut account = None;
     let mut account_observed_at = 0;
     let mut quota_candidates = QuotaCandidates::default();
     let mut last_account_read = Instant::now() - super::REFRESH_INTERVAL;
+    let mut account_refresh_pending = false;
     let mut last_owner_attempt = Instant::now() - super::REFRESH_INTERVAL;
     let mut last_hot = Instant::now() - Duration::from_secs(1);
+    let mut last_quota_recovery = Instant::now();
     let mut hot_files = hot::HotFiles::default();
     let mut last_heartbeat = Instant::now() - super::REFRESH_INTERVAL;
     let mut last_cycle = 0;
-    let mut last_data_version = 0;
+    let mut last_publication_version = None;
     let mut dirty = false;
     let mut last_observations = Vec::new();
     let mut cached_health = Health::default();
     let mut reclassified = false;
     loop {
-        pending_refresh |= force.swap(false, Ordering::Relaxed);
+        account_refresh_pending |= force.swap(false, Ordering::Relaxed);
+        let tick = Instant::now();
+        let activity_changes = activity.take();
+        if let Some(changes) = &activity_changes {
+            scheduler.update_activity(tick, changes);
+            relay.observe(changes);
+        }
         let now = crate::time::now_epoch_secs();
         let mut health = cached_health.clone();
         let opened = if store.is_none()
@@ -788,17 +992,24 @@ pub(super) fn run(
                     Ok(db) => {
                         owner = true;
                         store = Some(db);
-                        last_inventory = Instant::now() - super::REFRESH_INTERVAL;
+                        scheduler.reset_inventory();
+                        warm_publish_pending = true;
                         Ok(())
                     }
                     Err(error) if error.starts_with("collector busy") => {
                         owner = false;
-                        match store::Store::open_reader(path) {
-                            Ok(db) => {
-                                store = Some(db);
-                                Ok(())
+                        if store.is_some() {
+                            // data_version is only comparable on one live connection.
+                            Ok(())
+                        } else {
+                            match store::Store::open_reader(path) {
+                                Ok(db) => {
+                                    store = Some(db);
+                                    warm_publish_pending = true;
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
                             }
-                            Err(e) => Err(e),
                         }
                     }
                     Err(e) => Err(e),
@@ -810,12 +1021,13 @@ pub(super) fn run(
         };
         let operation = (|| -> Result<Option<Update>, String> {
             opened?;
-            if last_account_read.elapsed() >= super::REFRESH_INTERVAL || pending_refresh {
+            if last_account_read.elapsed() >= super::REFRESH_INTERVAL || account_refresh_pending {
                 account_observed_at = crate::time::now_epoch_millis();
                 let next_account = super::attribution::daemon_account();
                 dirty |= next_account != account;
                 account = next_account;
                 last_account_read = Instant::now();
+                account_refresh_pending = false;
             }
             // Pair the numerator only with a boundary fetched for this account.
             // A stale/error-retained quota from the previous login stays excluded.
@@ -824,23 +1036,29 @@ pub(super) fn run(
                 .ok()
                 .map_or(0, |cycle| cycle.for_account(account.as_deref()));
             let db = store.as_ref().ok_or("Usage history unavailable")?;
+            relay.tick(
+                owner,
+                path.as_deref().ok(),
+                &roots_json,
+                activity_changes.as_deref().unwrap_or_default(),
+                tick,
+                &mut scheduler,
+            );
             if owner {
-                dirty |= db.import_attribution(now)?;
+                db.import_attribution(now)?;
                 if !reclassified {
                     reclassified = true;
                     reclassify_oversized_issues(db)?;
                 }
-            } else {
-                let version = db.data_version()?;
-                dirty |= last_data_version != version;
-                last_data_version = version;
             }
+            let due: Vec<_> = scheduler
+                .discoveries(tick)
+                .into_iter()
+                .filter(|source| owner || *source == Source::Codex)
+                .collect();
             // Publish persisted windows before doing a potentially large inventory.
-            if last_publish.elapsed() >= Duration::from_secs(1)
-                && last_inventory.elapsed() >= super::REFRESH_INTERVAL
-                && queue.is_empty()
-                && urgent.is_empty()
-            {
+            if warm_publish_pending {
+                last_publication_version = Some(db.publication_version()?);
                 health = read_health(db, &roots_json, owner, &log)?;
                 cached_health = health.clone();
                 let warm = health.clone();
@@ -859,48 +1077,71 @@ pub(super) fn run(
                     return Err("usage receiver closed".into());
                 }
                 last_publish = Instant::now();
+                last_cycle = serving_cycle;
+                warm_publish_pending = false;
+                dirty = db.has_events_at(now as i64)?;
             }
-            let mut hot_changed = false;
-            let discovered = last_inventory.elapsed() >= super::REFRESH_INTERVAL
-                || (last_inventory.elapsed() >= Duration::from_secs(1) && pending_refresh);
-            if discovered {
-                pending_refresh = false;
-                let (files, errors) = inventory(&roots);
-                hot_files.discover(&files, now);
-                if owner {
-                    let ordinary = files
-                        .into_iter()
-                        .filter(|file| {
-                            !urgent
-                                .iter()
-                                .any(|pending: &SourceFile| pending.path == file.path)
-                        })
-                        .collect();
-                    merge_inventory(&mut queue, ordinary);
+            let discovered = !due.is_empty();
+            for source in due {
+                let roots: Vec<_> = roots
+                    .iter()
+                    .filter(|entry| entry.0 == source)
+                    .cloned()
+                    .collect();
+                let (files, mut errors) = if source == Source::Dsh {
+                    dsh_inventory::inventory(&roots)
+                } else {
+                    inventory(&roots)
+                };
+                if source == Source::Codex {
+                    hot_files.discover(files.iter().map(|(file, _)| file), now);
                 }
-                scan_errors = errors;
-                last_inventory = Instant::now();
                 if owner {
-                    db.set_meta("roots", &roots_json)?;
-                    for (_, root) in &roots {
-                        let key = format!("root_seen:{}", root.display());
-                        if root.is_dir() {
-                            db.set_meta(&key, "1")?;
-                        } else if db.get_meta(&key)?.is_some() {
-                            scan_errors.push(format!(
-                                "Previously imported root unavailable: {}",
-                                root.display()
-                            ));
-                        }
+                    check_roots(db, &roots, &mut errors, !files.is_empty())?;
+                }
+                let (watched, files): (Vec<_>, Vec<_>) = scheduler
+                    .observe(source, tick, files)
+                    .into_iter()
+                    .partition(|file| scheduler.watches(file, tick));
+                if source == Source::Codex {
+                    hot_files.mark_changed(&watched, true);
+                    hot_files.mark_changed(&files, false);
+                }
+                if owner {
+                    if source == Source::Dsh {
+                        dsh_queue.retain_known(&scheduler);
+                        dsh_queue.enqueue(watched, &mut scheduler, true);
+                        dsh_queue.enqueue(files, &mut scheduler, false);
+                    } else {
+                        queue.retain(|file| file.source != source || scheduler.tracks(&file.path));
+                        urgent.retain(|file| file.source != source || scheduler.tracks(&file.path));
+                        enqueue_hot(&mut queue, &mut urgent, watched);
+                        let files = files
+                            .into_iter()
+                            .filter(|file| !urgent.iter().any(|pending| pending.path == file.path))
+                            .collect();
+                        merge_inventory(&mut queue, files);
                     }
-                    db.set_meta("importing", "1")?;
+                    scan_errors.insert(source, errors);
                 }
+            }
+            let changed = scheduler.probe(tick);
+            hot_files.mark_changed(&changed, true);
+            if owner {
+                let (dsh, regular) = changed
+                    .into_iter()
+                    .partition(|file| file.source == Source::Dsh);
+                enqueue_hot(&mut queue, &mut urgent, regular);
+                dsh_queue.enqueue(dsh, &mut scheduler, true);
             }
             if last_hot.elapsed() >= Duration::from_secs(1) {
-                let changed = hot_files.poll(&mut quota_candidates);
-                hot_changed = !changed.is_empty();
+                if last_quota_recovery.elapsed() >= super::REFRESH_INTERVAL {
+                    hot_files.recover(codex_live_root, now);
+                    last_quota_recovery = Instant::now();
+                }
+                let files = hot_files.poll(&mut quota_candidates);
                 if owner {
-                    enqueue_hot(&mut queue, &mut urgent, changed);
+                    enqueue_hot(&mut queue, &mut urgent, files);
                 }
                 last_hot = Instant::now();
             }
@@ -909,18 +1150,31 @@ pub(super) fn run(
                     db.set_meta("heartbeat", &now.to_string())?;
                     last_heartbeat = Instant::now();
                 }
-                let had_backlog = !queue.is_empty() || !urgent.is_empty();
-                dirty |= had_backlog;
+                let had_backlog = !queue.is_empty() || !urgent.is_empty() || !dsh_queue.is_empty();
+                if discovered {
+                    db.set_meta("roots", &roots_json)?;
+                    if had_backlog {
+                        db.set_meta("importing", "1")?;
+                    }
+                }
                 // Each pass guarantees ordinary backlog service even if hot files
                 // keep growing. A batch may use up to its existing 100ms limit.
-                scan_queue(db, &mut urgent, Duration::from_millis(100))?;
-                scan_queue(db, &mut queue, Duration::from_millis(200))?;
+                scan_queue(db, &mut urgent, &mut scheduler, Duration::from_millis(100))?;
+                scan_queue(db, &mut queue, &mut scheduler, Duration::from_millis(200))?;
+                dsh_queue.scan(db, &mut scheduler, Duration::from_millis(100))?;
+                let errors = if discovered {
+                    let mut errors: Vec<_> = scan_errors.values().flatten().cloned().collect();
+                    errors.sort_unstable();
+                    errors
+                } else {
+                    Vec::new()
+                };
                 finish_inventory(
                     db,
                     discovered,
                     had_backlog,
-                    queue.is_empty() && urgent.is_empty(),
-                    &scan_errors,
+                    queue.is_empty() && urgent.is_empty() && dsh_queue.is_empty(),
+                    &errors,
                 )?;
             }
             let observations = quota_candidates.observations(
@@ -928,19 +1182,25 @@ pub(super) fn run(
                 account.as_deref(),
                 crate::time::now_epoch_millis(),
             )?;
-            dirty |=
-                observations != last_observations || hot_changed || serving_cycle != last_cycle;
+            let version = db.publication_version()?;
+            dirty |= last_publication_version != Some(version)
+                || observations != last_observations
+                || serving_cycle != last_cycle;
+            last_publication_version = Some(version);
             last_observations = observations;
             let cadence_due = last_publish.elapsed() >= super::REFRESH_INTERVAL;
             let live_due = last_publish.elapsed() >= Duration::from_secs(1) && dirty;
             if cadence_due || live_due {
                 health = read_health(db, &roots_json, owner, &log)?;
                 cached_health = health.clone();
-                dirty = false;
+                let observed_at = crate::time::now_epoch_secs() as i64;
+                // A turn committed in this second is just outside [start, end).
+                // Keep one publication pending so it appears on the next tick.
+                dirty = db.has_events_at(observed_at)?;
                 last_cycle = serving_cycle;
                 Ok(Some(live_snapshot(
                     db,
-                    now as i64,
+                    observed_at,
                     serving_cycle,
                     account.as_deref(),
                     health.clone(),
@@ -968,8 +1228,10 @@ pub(super) fn run(
                 // Keep the last usable UI snapshot; never replace it with zeros.
                 store = None;
                 owner = false;
+                relay.disconnect();
                 queue.clear();
                 urgent.clear();
+                dsh_queue = DshQueues::default();
                 Some(unavailable(health.clone()))
             }
         };
@@ -1000,14 +1262,11 @@ pub(super) fn run(
             }
             last_publish = Instant::now();
         }
-        if (queue.is_empty() && urgent.is_empty()) || store.is_none() || !owner {
-            let interval = if owner && pending_refresh {
-                Duration::from_secs(1).saturating_sub(last_inventory.elapsed())
-            } else {
-                pending_refresh = false;
-                Duration::from_secs(1)
-            };
-            super::sleep_until_due(interval, force);
+        if (queue.is_empty() && urgent.is_empty() && dsh_queue.is_empty())
+            || store.is_none()
+            || !owner
+        {
+            super::sleep_until_due(Duration::from_secs(1), force);
         } else {
             std::thread::yield_now();
         }
@@ -1507,6 +1766,49 @@ mod tests {
         assert_eq!(update.codex_all.recent[0].total.tokens.total(), 110);
         assert!(update.codex_all.recent[0].total.cost > 0);
     }
+
+    #[test]
+    fn current_second_schedules_another_publication_and_preserves_window_bounds() {
+        let (temp, db, codex) = setup();
+        append(&codex.path, &event(100));
+        assert!(scan_batch(&db, &codex).unwrap());
+        let claude = SourceFile {
+            source: Source::Claude,
+            path: temp.path().join("claude.jsonl"),
+            modified: 0,
+        };
+        fs::write(
+            &claude.path,
+            concat!(
+                "{\"timestamp\":\"2026-10-26T01:00:00.999Z\",\"sessionId\":\"s\",\"message\":{\"id\":\"now\",\"model\":\"deepseek-flash\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n",
+                "{\"timestamp\":\"2026-10-26T01:00:01.000Z\",\"sessionId\":\"s\",\"message\":{\"id\":\"future\",\"model\":\"deepseek-flash\",\"usage\":{\"input_tokens\":20,\"output_tokens\":2}}}\n"
+            ),
+        )
+        .unwrap();
+        assert!(scan_batch(&db, &claude).unwrap());
+        let now = super::super::parse_timestamp("2026-10-26T01:00:00Z").unwrap();
+        assert!(db.has_events_at(now).unwrap());
+        let first = snapshot(&db, now, 0, None, Health::default()).unwrap();
+        assert_eq!(
+            first.spends[Window::Last24Hours.code() as usize].total_tokens(),
+            0
+        );
+        assert_eq!(first.codex_all.recent[0].total.tokens.total(), 0);
+        let update = snapshot(&db, now + 1, 0, None, Health::default()).unwrap();
+        assert!(db.has_events_at(now + 1).unwrap());
+        assert!(!db.has_events_at(now + 2).unwrap());
+        assert_eq!(
+            update.spends[Window::Last24Hours.code() as usize].total_tokens(),
+            11
+        );
+        assert_eq!(
+            update.codex_all.recent[metering::Recent::Day.index()]
+                .total
+                .tokens
+                .total(),
+            110
+        );
+    }
     #[test]
     fn account_scope_splits_records_by_creator_account() {
         let temp = tempfile::tempdir().unwrap();
@@ -1665,9 +1967,12 @@ mod tests {
 }
 
 #[cfg(test)]
+mod dsh_integration_tests;
+
+#[cfg(test)]
 mod benchmarks {
     use super::*;
-    fn peak_rss_bytes() -> u64 {
+    pub(super) fn peak_rss_bytes() -> u64 {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
             return 0;
@@ -1775,11 +2080,8 @@ mod benchmarks {
         let (files, errors) = inventory(&roots);
         assert!(errors.is_empty());
         let n = files.len();
-        let source_bytes: u64 = files
-            .iter()
-            .map(|f| fs::metadata(&f.path).unwrap().len())
-            .sum();
-        for file in &files {
+        let source_bytes: u64 = files.iter().map(|(_, stamp)| stamp.4).sum();
+        for (file, _) in &files {
             while !scan_batch(&db, file).unwrap() {}
         }
         let import_ms = started.elapsed().as_millis();
@@ -1798,7 +2100,7 @@ mod benchmarks {
             read_health(&db, "[]", true, &Ok(temp.path().join("diagnostic.log"))).unwrap();
         let health_us = health_started.elapsed().as_micros();
         let idle = Instant::now();
-        for f in &files {
+        for (f, _) in &files {
             assert!(scan_batch(&db, f).unwrap());
         }
         let idle_ms = idle.elapsed().as_millis();

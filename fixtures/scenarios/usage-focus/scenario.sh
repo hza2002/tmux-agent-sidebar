@@ -35,7 +35,7 @@ else:
     tmux send-keys -t "$SIDEBAR_PANE" -l "$input"
     sleep 0.2
 }
-for mode in empty empty-narrow zero empty-cycle full narrow wide daily both-daily both-daily-narrow click compact off-peak error error-narrow history-error history-error-narrow history-error-popup history-import; do
+for mode in empty empty-narrow zero empty-cycle full narrow wide daily both-daily both-daily-narrow click compact off-peak error error-narrow history-error history-error-narrow history-error-popup history-import dsh-partial dsh-partial-narrow; do
     width=35
     height=20
     arg=""
@@ -55,6 +55,8 @@ for mode in empty empty-narrow zero empty-cycle full narrow wide daily both-dail
     if [[ "$mode" == history-error-narrow ]]; then width=28; arg="history-error"; fi
     if [[ "$mode" == history-error-popup ]]; then width=40; arg="history-error-popup"; fi
     if [[ "$mode" == history-import ]]; then arg="history-import"; fi
+    if [[ "$mode" == dsh-partial* ]]; then arg="dsh-partial"; fi
+    if [[ "$mode" == dsh-partial-narrow ]]; then width=28; fi
     tmux -f "$TMUX_CONF" new-session -d -s "$SESSION" -x "$width" -y "$height" -c "$ROOT"
     WINDOW=$(tmux display-message -t "$SESSION" -p '#{window_id}')
     SIDEBAR_PANE=$(tmux list-panes -t "$WINDOW" -F '#{pane_id}' | head -n 1)

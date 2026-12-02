@@ -162,16 +162,24 @@ Invariants:
 - tests and captures use private data/state roots, never the user's history;
 - changes to extraction, identity or canonical equality require replay fixtures.
 
+The pane refresh publishes coalesced session activity through
+`src/usage/activity.rs`. The usage scheduler in `src/usage/history/schedule.rs`
+maps hints to discovered files, checks active and recently stopped sessions,
+and schedules fallback discovery per source. The elected writer consumes
+advisory hints from matching read-only sidebars. DSH inventory, its v4 decoder,
+and attempt projection live in `src/usage/history/dsh_*.rs`.
+
 Codex quota observations are ephemeral outputs of this same collector, not
 metering evidence. Exact runtime attribution is revalidated on publication;
 quota fields never enter canonical equality or parser checkpoints. The quota
 leaf owns projection and fallback cadence; active reads reuse the adapter's
 bounded daemon control transport. Both usage and quota select the daemon account.
 The validated weekly quota window also supplies the account usage cycle.
-Known recent Codex files have a bounded one-second read path, separate from
-thirty-second directory discovery. Startup recovery requires explicit session
-and turn context. Read-only history followers share quota extraction without
-writing checkpoints or evidence; the history database still has one writer.
+Known active Codex files share the usage scheduler's metadata checks. The
+bounded quota tail also recovers recent rollouts every 30 seconds. Startup
+recovery requires explicit session and turn context. Read-only history followers
+share quota extraction, and the elected collector writes checkpoints and
+evidence. See the [usage scheduling decision](../decisions/2026-12-02-usage-activity-scheduling.md).
 
 Minimum checks: synthetic extraction/store/collector tests, isolated crash and
 maintenance checks, full verifier, and real UI captures for health changes.

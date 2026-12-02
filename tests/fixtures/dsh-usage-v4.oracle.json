@@ -1,0 +1,29 @@
+{
+  "nativeDshVersion": "0.2.2-rc.5",
+  "codecPackage": "@deepseek-ai/dsh-session-format-catalog",
+  "oraclePackage": "@deepseek-ai/dsh-token-meter/client",
+  "turns": [
+    {
+      "uncachedInputTokens": 300,
+      "outputTokens": 70,
+      "totalTokens": 750,
+      "cacheReadTokens": 380,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 12
+    },
+    {
+      "uncachedInputTokens": 130,
+      "outputTokens": 10,
+      "totalTokens": 180,
+      "cacheReadTokens": 40,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 1,
+      "routes": [
+        {
+          "provider": "deepseek-account",
+          "model": "deepseek-v4-pro"
+        }
+      ]
+    }
+  ]
+}

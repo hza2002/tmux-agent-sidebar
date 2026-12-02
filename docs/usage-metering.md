@@ -109,8 +109,24 @@ estimation assumptions are documented below and inspectable with
 
 ## Coverage and unavailable costs
 
-The scanner reads Codex sessions and archived sessions plus Claude Code project
-logs for DeepSeek. This is local coverage only. Account attribution follows the
+The DeepSeek row combines recognized models in local Claude Code, Codex and
+native DSH sessions. For dsh-TUI the source is `$DSH_HOME/sessions`, defaulting
+to `~/.dsh/sessions`. Changing DeepSeek logins or API keys keeps these
+contributions in the same row. Each request uses the published price for its
+recorded model and time. A custom endpoint may bill differently. Metering
+requires no DeepSeek credentials or account requests.
+
+DSH v4 sessions can be plain JSONL or checksummed Zstandard frames. The reader
+counts each settled model attempt once, including measured retries. It skips
+inherited fork history and includes the child's own requests. A reported token
+total can remain known when its cache split is missing. Incomplete amounts
+carry `?`, unavailable cache percentages show `--`, and an unpriced model
+still contributes its known tokens. An interrupted call with no counters marks
+its window incomplete. Persistent history warnings cover malformed input and
+unresolved model attribution. `usage-history status` reports effective DSH records, unpriced
+records and attempts with unassigned models. See the [DSH metering decision](decisions/2026-12-02-dsh-usage-history.md).
+
+Codex account attribution follows the
 runtime observation policy above; missing hooks, turn IDs or unsupported runtime
 modes reduce account coverage. Subagents without their own observations remain
 unassigned. No view claims account-wide billing completeness.
@@ -198,21 +214,40 @@ title is ` Usage`; local-log scope is documented above and in that status out
 
 ## Runtime and recovery
 
-An enabled sidebar discovers files after pane status changes and on a 30-second
-fallback, with one-second change checks for a bounded set of recent Codex files.
-`@sidebar_quota off` stops collection; layout-driven footer hiding does not.
-One collector owns the local history lock; other sidebar processes read
-committed snapshots and extract ephemeral quota without writing history.
-Startup quota recovery uses bounded recent-file reads and requires explicit
-session/turn context; it neither replays usage nor renews old observation times.
-Different configured root sets are reported instead of
-silently claiming equivalent coverage. No new daemon, hook, or agent setup is
-required.
+Codex, Claude Code and DSH share the usage scheduler. Existing hooks and
+plugins publish pane activity. The collector checks known active session files
+about once per second and keeps a ten-second watch after completion to catch
+late writes. Only changed files enter the incremental reader. Activity for an
+unknown session can bring forward discovery for that source. While a named
+session is active and its file has yet to appear, that source reconciles at
+least every 30 seconds. Fallback discovery starts at 30 seconds and backs off
+to fifteen minutes while the source stays
+unchanged, which recovers missed signals and work outside tmux.
+
+`@sidebar_quota off` stops collection. Layout-driven footer hiding keeps it
+running. One collector owns the history lock. Sidebars using the same ledger
+and roots can forward advisory activity across tmux servers, and only the
+collector reads those hints into its usage schedule and writes the ledger.
+Different roots are reported as a coverage difference.
+The collector and its readers recompute window totals promptly when recorded
+usage, attribution, quota or coverage changes. Cursor and heartbeat writes
+leave totals cached until the normal refresh advances the rolling windows.
+
+Window queries use an exclusive end timestamp. If a record is written during
+the observation second, the worker schedules the next snapshot one second
+later so the record appears as soon as that second is inside the window.
+
+Codex passive quota also runs in read-only sidebars. Changed known files can
+trigger prompt checks. A separate 30-second recovery tick checks a bounded set
+of recent rollouts and checks today's and yesterday's live rollout directories
+for new files. Startup quota recovery requires explicit session and turn
+context and retains the original observation time.
 
 The worker imports every available supported JSONL file, including old-mtime
 files and archived Codex sessions. Recent files are prioritized; historical
-backfill resumes at committed complete-line checkpoints and interleaves recent
-refreshes. An incomplete final line is retried. Sources are read only.
+backfill resumes at complete-line or verified-frame checkpoints and interleaves
+recent refreshes. Incomplete final lines or frames wait for more bytes.
+Verified frames preceding a damaged tail remain usable. Sources are read only.
 
 History lives at `$XDG_DATA_HOME/tmux-agent-sidebar/usage.sqlite3`, or
 `~/.local/share/tmux-agent-sidebar/usage.sqlite3` when XDG is unset or relative.
@@ -234,6 +269,9 @@ still surface immediately.
 Price-only changes recompute from retained records without original transcripts.
 Future normalization changes require a deliberate backed-up migration; the current
 binary refuses unknown schema or normalizer versions rather than guessing.
+The first v2 writer creates a verified `backups/usage-before-schema-v2-*.sqlite3`
+next to the ledger and upgrades it transactionally, preserving v1 events and
+checkpoints. Restart older sidebar readers when adopting the new binary.
 
 Unchanged files require only metadata checks. Appends validate prefix and cursor
 boundary fingerprints; detected replacement/truncation/same-size rewrites reparse

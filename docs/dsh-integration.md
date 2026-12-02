@@ -74,10 +74,23 @@ is performed.
   and title changes do not revive a read reply. A temporary question overlay
   preserves the acknowledgement and transition time of the completion it covers.
 
-Timed/continued questions, TUI authentication dialogs, quotas/spend, tool history,
+Timed/continued questions, TUI authentication dialogs, account quotas, tool history,
 goals/jobs and child rows are outside this increment. Another plugin that handles
 input before this observer or bypasses the legacy question chain can hide that
 signal. No inference from terminal text or private registry compensates for it.
+
+## Usage
+
+The sidebar's Usage collector reads native DSH v4 session history independently
+of the pane plugin. Its existing `ds` row includes DSH and Claude Code DeepSeek
+usage at the published model rates. This works with API keys and account login,
+requires no additional setup, and sends no DeepSeek requests. The selected
+window and cache indicators follow the [local metering rules](usage-metering.md).
+
+Pane activity from the existing plugin selects session files for prompt local
+metadata checks. After completion the collector keeps watching for ten seconds
+so it can pick up delayed writes. Periodic discovery covers missed hints and
+sessions outside tmux.
 
 ## Transport and lifecycle
 

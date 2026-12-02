@@ -416,12 +416,27 @@ fn usage_line(state: &AppState) -> QuotaLine {
             });
             spans.push(QuotaSpan::label(" "));
             spans.push(QuotaSpan {
-                text: usage_tokens(state, UsageRow::DeepSeek, spend.tokens.total()),
+                text: if spend.incomplete_tokens && spend.total_tokens() == 0 {
+                    "--".into()
+                } else {
+                    let mut text = usage_tokens(state, UsageRow::DeepSeek, spend.total_tokens());
+                    if spend.incomplete_tokens {
+                        text.push('?');
+                    }
+                    text
+                },
                 kind: QuotaSpanKind::UsageTokens,
             });
             spans.push(QuotaSpan::label(" "));
             spans.push(QuotaSpan {
-                text: cache_ratio(spend.tokens),
+                text: if spend.incomplete_cache {
+                    cache_field("--")
+                } else {
+                    cache_ratio(crate::usage::Tokens {
+                        uncached: spend.tokens.uncached.saturating_add(spend.additional_input),
+                        ..spend.tokens
+                    })
+                },
                 kind: QuotaSpanKind::UsageCache,
             });
             spans.push(QuotaSpan::label(" "));
@@ -463,7 +478,7 @@ fn peak_span(state: &AppState) -> QuotaSpan {
 /// Share of input tokens served from cache, shared by all usage providers.
 /// `--` when nothing was billed rather than an invented 0%.
 fn cache_ratio(tokens: crate::usage::Tokens) -> String {
-    let input = tokens.uncached + tokens.cached;
+    let input = tokens.uncached.saturating_add(tokens.cached);
     if input == 0 {
         return cache_field("--");
     }
@@ -1768,6 +1783,7 @@ mod tests {
             },
             cost_cny,
             unpriced,
+            ..Default::default()
         });
         state
     }

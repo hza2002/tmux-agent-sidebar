@@ -46,10 +46,11 @@ mkdir -p "$test_tmux_dir/activity" "$test_tmux_dir/tmp" "$test_tmux_dir/data" "$
   export TMPDIR="$test_tmux_dir/tmp"
   export TMUX_TMPDIR="$test_tmux_dir"
   export TMUX_AGENT_ACTIVITY_DIR="$test_tmux_dir/activity"
-  # Keep child sidebar usage history and Codex socket lookup private.
+  # Keep child sidebar usage history, DSH sessions and Codex sockets private.
   export XDG_DATA_HOME="$test_tmux_dir/data"
   export XDG_STATE_HOME="$test_tmux_dir/state"
   export CODEX_HOME="$test_tmux_dir/codex"
+  export DSH_HOME="$test_tmux_dir/dsh"
 
   echo "==> cargo test (isolated tmux: $test_tmux_dir)"
   cargo test

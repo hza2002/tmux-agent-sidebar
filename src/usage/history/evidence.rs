@@ -84,6 +84,19 @@ pub(super) struct Selection {
 /// Callers must not group records merely because their token counts match.
 pub(super) fn reconcile(group: &[Evidence]) -> Option<Selection> {
     let first = group.first()?;
+    if first.source == "dsh" {
+        let conflict = group.iter().any(|item| item.canonical != first.canonical);
+        let selected = group
+            .iter()
+            .position(|item| item.record.is_some())
+            .unwrap_or(0);
+        return Some(Selection {
+            key: first.key.clone(),
+            record: group[selected].record.clone(),
+            issue: conflict.then(|| "conflicting metering evidence for one DSH attempt".into()),
+            selected,
+        });
+    }
     let response = group
         .iter()
         .find_map(|e| e.response.as_deref().or(e.related_response.as_deref()));
@@ -145,6 +158,7 @@ fn set_record_key(record: &mut Record, key: &str) {
     match &mut record.id {
         RecordId::Claude { message_id } => *message_id = key.into(),
         RecordId::Codex { identity, .. } => *identity = key.into(),
+        RecordId::Dsh { identity } => *identity = key.into(),
     }
 }
 
@@ -172,6 +186,7 @@ pub(super) fn parse_line(
     match source {
         Source::Claude => parse_claude(&value, path, offset),
         Source::Codex => parse_codex(&value, path, offset, context),
+        Source::Dsh => Err("DSH records require the native session reader".into()),
     }
 }
 
@@ -195,6 +210,7 @@ pub(super) fn parse_line_with_quota(
             let quota = quota_candidate(&v, context);
             parse_codex(&v, path, offset, context).map(|entries| (entries, quota))
         }
+        Source::Dsh => Err("DSH records require the native session reader".into()),
     }
 }
 
@@ -574,6 +590,7 @@ fn record(
     };
     Ok(Record {
         codex: meta,
+        dsh: None,
         ts,
         family: family_for(model),
         tokens,

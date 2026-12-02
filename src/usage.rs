@@ -1,7 +1,7 @@
 //! Local usage for DeepSeek and Codex (fork-only).
 //!
-//! Reads the agents' own session logs — Codex `sessions/**/*.jsonl` and Claude
-//! Code `projects/**/*.jsonl`, normalizes billable usage, and reports calendar,
+//! Reads local Codex, Claude Code and native DSH session logs, normalizes
+//! billable usage, and reports calendar,
 //! rolling, and quota-cycle totals with historical list prices. Nothing here
 //! makes model-service requests or performs I/O on the render path. The
 //! background worker reads the local daemon's account over its control socket;
@@ -35,6 +35,7 @@ use std::io::{Seek, SeekFrom};
 #[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 
+pub(crate) mod activity;
 pub mod history;
 pub mod metering;
 pub mod pricing;
@@ -57,9 +58,8 @@ use serde_json::Value;
 const SECS_PER_DAY: i64 = 86_400;
 const SECS_PER_HOUR: i64 = 3_600;
 
-/// Fallback cadence for the background scan. The hook trigger is what makes a
-/// finished turn show up promptly; this only covers a missed trigger, and the
-/// number can only change while an agent is writing, so 30s is plenty.
+/// Maintenance interval for usage snapshots, collector ownership and Codex
+/// account/quota recovery. Session file discovery has its own activity schedule.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 // ─── Pricing ────────────────────────────────────────────────────────────────
@@ -264,11 +264,21 @@ pub struct Spend {
     /// Set when a DeepSeek-family model had no price entry. Its tokens are
     /// counted; its cost is not guessed.
     pub unpriced: bool,
+    /// Tokens known from the reported total but absent from the three legacy buckets.
+    pub additional_tokens: u64,
+    /// Input other than uncached tokens and cache reads (e.g. cache writes).
+    pub additional_input: u64,
+    pub incomplete_tokens: bool,
+    pub incomplete_cache: bool,
 }
 
 impl Spend {
     pub fn is_empty(&self) -> bool {
-        self.tokens.total() == 0
+        self.total_tokens() == 0 && !self.incomplete_tokens
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.tokens.total().saturating_add(self.additional_tokens)
     }
 }
 
@@ -461,13 +471,53 @@ enum RecordId {
     },
     /// Claude Code writes the same `message.id` once per streamed content
     /// block; the entry with the largest token total is the real one.
-    Claude { message_id: Box<str> },
+    Claude {
+        message_id: Box<str>,
+    },
+    Dsh {
+        identity: Box<str>,
+    },
+}
+
+/// The native request route and independently known billing counters.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DshMeta {
+    model: String,
+    provider: Option<String>,
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    output: Option<u64>,
+    reasoning: Option<u64>,
+    total: Option<u64>,
+}
+
+impl DshMeta {
+    fn known_input(&self) -> Option<u64> {
+        self.total
+            .zip(self.output)
+            .and_then(|(t, o)| t.checked_sub(o))
+            .or_else(|| {
+                self.input?
+                    .checked_add(self.cache_read?)?
+                    .checked_add(self.cache_write?)
+            })
+    }
+
+    fn priceable(&self) -> bool {
+        self.input.is_some()
+            && self.cache_read.is_some()
+            && self.output.is_some()
+            && self.cache_write == Some(0)
+    }
 }
 
 /// One effective, priced-or-countable usage event.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Record {
     codex: Option<metering::EventMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsh: Option<DshMeta>,
     ts: i64,
     /// `None` means "DeepSeek model without a price entry".
     family: Option<Family>,
@@ -492,14 +542,41 @@ struct CachedFile {
 // ─── Scan ───────────────────────────────────────────────────────────────────
 
 /// Which agent's log tree a root belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Source {
     Codex,
     Claude,
+    Dsh,
 }
 
-/// Log roots the scanner reads. Codex honours `$CODEX_HOME`; Claude mirrors
-/// the `~/.claude` path the rest of the fork already uses.
+/// Mirror the native dsh-home-paths environment override and tilde expansion.
+fn dsh_home(home: &std::path::Path, configured: Option<&str>) -> PathBuf {
+    let Some(path) = configured.filter(|path| !path.trim().is_empty()) else {
+        return home.join(".dsh");
+    };
+    if path == "~" {
+        return home.to_owned();
+    }
+    let root = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .map_or_else(
+            || PathBuf::from(path),
+            |tail| home.join(tail.trim_start_matches('/')),
+        );
+    let absolute = std::path::absolute(&root).unwrap_or(root);
+    let mut result = PathBuf::new();
+    for part in absolute.components() {
+        if part == std::path::Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+        }
+    }
+    result
+}
+
+/// Agent log roots used by the elected collector.
 pub fn roots() -> Vec<(Source, PathBuf)> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -507,10 +584,12 @@ pub fn roots() -> Vec<(Source, PathBuf)> {
     let codex = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"));
+    let dsh = dsh_home(&home, std::env::var("DSH_HOME").ok().as_deref());
     vec![
         (Source::Codex, codex.join("sessions")),
         (Source::Codex, codex.join("archived_sessions")),
         (Source::Claude, home.join(".claude").join("projects")),
+        (Source::Dsh, dsh.join("sessions")),
     ]
 }
 
@@ -722,7 +801,7 @@ fn aggregate<'a>(records: impl Iterator<Item = &'a Record>, start: i64) -> Spend
             continue;
         }
         match &record.id {
-            RecordId::Codex { .. } => {
+            RecordId::Codex { .. } | RecordId::Dsh { .. } => {
                 if !codex_seen.insert(&record.id) {
                     continue;
                 }
@@ -760,19 +839,42 @@ fn aggregate<'a>(records: impl Iterator<Item = &'a Record>, start: i64) -> Spend
 
 fn add_record(spend: &mut Spend, record: &Record) -> u128 {
     spend.tokens.add(record.tokens);
-    let model = record.family.map(|f| match f {
-        Family::Flash => "deepseek-flash",
-        Family::Pro => "deepseek-v4-pro",
-    });
-    match model.and_then(|model| pricing::version(pricing::BOOK, model, record.ts)) {
-        Some(v) => pricing::cost(
-            v.rates(record.ts, record.tokens.uncached + record.tokens.cached),
-            record.tokens,
-        ),
+    if let Some(dsh) = &record.dsh {
+        let input = dsh.known_input();
+        let total = dsh.total.or_else(|| input?.checked_add(dsh.output?));
+        let writes = dsh.cache_write.unwrap_or(0);
+        let accounted_input = record.tokens.uncached.saturating_add(record.tokens.cached);
+        spend.additional_input = spend
+            .additional_input
+            .saturating_add(input.map_or(writes, |v| v.saturating_sub(accounted_input)));
+        spend.additional_tokens = spend
+            .additional_tokens
+            .saturating_add(total.map_or(writes, |v| v.saturating_sub(record.tokens.total())));
+        spend.incomplete_tokens |= total.is_none();
+        spend.incomplete_cache |= input.is_none() || dsh.cache_read.is_none();
+    }
+    match record.deepseek_rates() {
+        Some(rates) => pricing::cost(rates, record.tokens),
         None => {
             spend.unpriced = true;
             0
         }
+    }
+}
+
+impl Record {
+    fn deepseek_rates(&self) -> Option<pricing::Rates> {
+        if self.dsh.as_ref().is_some_and(|dsh| !dsh.priceable()) {
+            return None;
+        }
+        let model = match self.family? {
+            Family::Flash => "deepseek-flash",
+            Family::Pro => "deepseek-v4-pro",
+        };
+        Some(pricing::version(pricing::BOOK, model, self.ts)?.rates(
+            self.ts,
+            self.tokens.uncached.saturating_add(self.tokens.cached),
+        ))
     }
 }
 
@@ -863,12 +965,12 @@ pub struct UsageState {
     /// Whether the scanner has reported at least once. The row stays hidden
     /// until then so the shared snapshot fixtures keep their current shape.
     pub received: bool,
-    /// Newest agent status-change stamp already turned into a scan request.
-    pub last_status_stamp: u64,
     /// All windows from the same background scan; switching requires no I/O.
     pub spends: Option<[Spend; 4]>,
-    /// Re-check-now request, set by activity and quota-cycle changes.
+    /// Re-check account and cycle projection when quota state changes.
     pub force: std::sync::Arc<AtomicBool>,
+    pub(crate) activity: std::sync::Arc<activity::ActivityMailbox>,
+    pub(crate) pane_activity: activity::PaneActivity,
 }
 
 impl Default for UsageState {
@@ -885,9 +987,10 @@ impl Default for UsageState {
             cycle: Default::default(),
             snapshot: None,
             received: false,
-            last_status_stamp: 0,
             spends: None,
             force: std::sync::Arc::new(AtomicBool::new(false)),
+            activity: Default::default(),
+            pane_activity: Default::default(),
         }
     }
 }
@@ -1095,12 +1198,16 @@ impl UsageState {
 }
 
 /// Refresh all windows in the existing background worker. Clicks only select cached results.
-pub fn poll_loop(tx: &Sender<Update>, force: &AtomicBool, cycle: &std::sync::Mutex<QuotaCycle>) {
-    history::run(tx, force, cycle);
+pub(crate) fn poll_loop(
+    tx: &Sender<Update>,
+    force: &AtomicBool,
+    cycle: &std::sync::Mutex<QuotaCycle>,
+    activity: &activity::ActivityMailbox,
+) {
+    history::run(tx, force, cycle, activity);
 }
 
-/// Sleep in one-second slices so the hook trigger takes effect within a
-/// second, exactly like the quota poller.
+/// Return early when an explicit account or cycle refresh is pending.
 fn sleep_until_due(interval: Duration, force: &AtomicBool) {
     let deadline = SystemTime::now() + interval;
     loop {
@@ -1148,6 +1255,7 @@ mod tests {
     fn codex_record(ts: i64, model: &str, tokens: Tokens) -> Record {
         Record {
             codex: None,
+            dsh: None,
             ts,
             family: family_for(model),
             tokens,
@@ -1164,6 +1272,7 @@ mod tests {
     fn claude_record(ts: i64, model: &str, message_id: &str, tokens: Tokens) -> Record {
         Record {
             codex: None,
+            dsh: None,
             ts,
             family: family_for(model),
             tokens,
@@ -1171,6 +1280,52 @@ mod tests {
                 message_id: message_id.into(),
             },
         }
+    }
+
+    #[test]
+    fn dsh_root_matches_native_environment_conventions() {
+        let home = std::path::Path::new("/home/example");
+        for value in [None, Some(""), Some("  ")] {
+            assert_eq!(dsh_home(home, value), home.join(".dsh"));
+        }
+        assert_eq!(dsh_home(home, Some("~")), home);
+        assert_eq!(dsh_home(home, Some("~/tmp/../work")), home.join("work"));
+        assert_eq!(
+            dsh_home(home, Some("/custom/dsh")),
+            PathBuf::from("/custom/dsh")
+        );
+    }
+
+    #[test]
+    fn reported_totals_and_cache_coverage_are_independent_of_price_coverage() {
+        let mut record = codex_record(FRI_0600, "deepseek-flash", tokens(100, 0, 20));
+        record.dsh = Some(DshMeta {
+            model: "deepseek-flash".into(),
+            provider: None,
+            input: Some(100),
+            cache_read: None,
+            cache_write: None,
+            output: Some(20),
+            reasoning: Some(5),
+            total: Some(200),
+        });
+        let mut spend = Spend::default();
+        assert_eq!(add_record(&mut spend, &record), 0);
+        assert_eq!(spend.total_tokens(), 200);
+        assert_eq!(spend.additional_input, 80);
+        assert!(spend.unpriced && spend.incomplete_cache && !spend.incomplete_tokens);
+
+        // A measured cache write contributes to the hit-rate denominator even
+        // though the published DeepSeek rates do not price cache creation.
+        let dsh = record.dsh.as_mut().unwrap();
+        dsh.cache_read = Some(60);
+        dsh.cache_write = Some(20);
+        record.tokens.cached = 60;
+        let mut spend = Spend::default();
+        assert_eq!(add_record(&mut spend, &record), 0);
+        assert_eq!(spend.total_tokens(), 200);
+        assert_eq!(spend.additional_input, 20);
+        assert!(spend.unpriced && !spend.incomplete_cache && !spend.incomplete_tokens);
     }
 
     #[test]

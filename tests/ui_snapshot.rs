@@ -778,6 +778,7 @@ fn set_spend(
         },
         cost_cny,
         unpriced: false,
+        ..Default::default()
     });
 }
 
@@ -813,6 +814,38 @@ fn snapshot_spend_row_joins_the_quota_block() {
      codex 5h  61% 2h13m wk  83% 3d
      kimi  5h  24% 2h13m wk  37% 3d
      ds当 天  ¥1.47  12.3M   98%   低 谷
+    ");
+}
+
+#[test]
+fn snapshot_dsh_partial_cache_keeps_the_reported_total_in_one_narrow_row() {
+    let pane = make_pane(AgentType::Dsh, PaneStatus::Idle);
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
+    state.bottom_panel_height = 0;
+    set_quota(&mut state, Some(vec![("wk", 83)]), None);
+    set_spend(
+        &mut state,
+        tmux_agent_sidebar::usage::Window::Last24Hours,
+        1.47,
+        (100, 0, 20),
+    );
+    let spend = state.usage.snapshot.as_mut().unwrap();
+    spend.additional_tokens = 80;
+    spend.unpriced = true;
+    spend.incomplete_cache = true;
+    insta::assert_snapshot!(render_to_string(&mut state, 28, 17), @"
+       1   0   0   0    — ▾
+    project
+    ┃  dsh
+    ╭ Activity ────────────────╮
+    │      No activity yet     │
+    ╰──────────────────────────╯
+    ╭ Git ─────────────────────╮
+    │    Working tree clean    │
+    ╰──────────────────────────╯
+      Usage ────────────── 󰬁24h
+     codex wk  83% 3d
+     ds24h ¥1.47?    200    低 谷
     ");
 }
 

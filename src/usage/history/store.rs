@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::evidence::{self, Evidence};
-use crate::usage::{Family, Record, RecordId, Tokens, metering};
+use crate::usage::{DshMeta, Family, Record, RecordId, Tokens, metering};
 
 const APPLICATION_ID: i64 = 0x5441_5355;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const NORMALIZER_VERSION: &str = "1";
 
 /// Aggregation reads countable fields only. The ledger has already resolved
@@ -25,6 +25,7 @@ const NORMALIZER_VERSION: &str = "1";
 #[derive(Deserialize)]
 struct CountedUsage {
     codex: Option<metering::EventMeta>,
+    dsh: Option<DshMeta>,
     ts: i64,
     family: Option<Family>,
     tokens: Tokens,
@@ -151,11 +152,8 @@ mod tests {
         let backup = temp.path().join("backup.sqlite3");
         db.backup(&backup).unwrap();
         assert_eq!(
-            Store::open_reader(&backup)
-                .unwrap()
-                .codex_account_counts()
-                .unwrap(),
-            db.codex_account_counts().unwrap()
+            Store::open_reader(&backup).unwrap().usage_counts().unwrap(),
+            db.usage_counts().unwrap()
         );
         let export = temp.path().join("export.jsonl");
         db.export(&export).unwrap();
@@ -443,6 +441,53 @@ mod tests {
     }
 
     #[test]
+    fn v1_migration_preserves_source_less_history_and_a_verified_v1_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("usage.sqlite3");
+        let old = Store::open_writer(&path).unwrap();
+        let deleted = temp.path().join("no-longer-present.jsonl");
+        let cursor = checkpoint(123);
+        old.apply_batch(&deleted, None, &[item(12)], &cursor, &[])
+            .unwrap();
+        old.connection
+            .pragma_update(None, "user_version", 1)
+            .unwrap();
+        drop(old);
+        let before = Store::open_reader(&path).unwrap();
+        assert_eq!(before.status().unwrap()["schema"], 1);
+        let historical = before.records(0, i64::MAX).unwrap();
+        assert_eq!(historical.len(), 1);
+        drop(before);
+        // A backup failure leaves v1 readable and eligible for a retry.
+        let backups = temp.path().join("backups");
+        fs::write(&backups, b"occupied").unwrap();
+        assert!(Store::open_writer(&path).is_err());
+        assert_eq!(
+            Store::open_reader(&path).unwrap().status().unwrap()["schema"],
+            1
+        );
+        fs::remove_file(&backups).unwrap();
+        let migrated = Store::open_writer(&path).unwrap();
+        assert_eq!(migrated.status().unwrap()["schema"], 2);
+        assert_eq!(migrated.records(0, i64::MAX).unwrap(), historical);
+        assert_eq!(migrated.checkpoint(&deleted).unwrap(), Some(cursor));
+        let backup_path = fs::read_dir(backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let restored = temp.path().join("restore.sqlite3");
+        Store::open_reader(&backup_path)
+            .unwrap()
+            .backup(&restored)
+            .unwrap();
+        let restored = Store::open_reader(&restored).unwrap();
+        assert_eq!(restored.status().unwrap()["schema"], 1);
+        assert_eq!(restored.records(0, i64::MAX).unwrap(), historical);
+    }
+
+    #[test]
     fn verified_backup_survives_purge_and_export_has_only_selected_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("usage.sqlite3");
@@ -526,6 +571,59 @@ mod tests {
             .unwrap();
         assert_eq!(store.records(ts, ts + 1).unwrap().len(), 1);
         assert!(store.records(ts - 1, ts).unwrap().is_empty());
+    }
+
+    #[test]
+    fn publication_tracks_evidence_and_coverage_but_ignores_cursor_only_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("usage.sqlite3");
+        let writer = Store::open_writer(&path).unwrap();
+        let follower = Store::open_reader(&path).unwrap();
+        let source = Path::new("/example/source.jsonl");
+        let initial = writer.publication_version().unwrap();
+        assert!(initial.0);
+        assert_eq!(follower.publication_version().unwrap(), initial);
+        let original_db_version = follower.data_version().unwrap();
+
+        writer
+            .apply_batch(source, None, &[], &checkpoint(100), &[])
+            .unwrap();
+        writer.set_meta("heartbeat", "123").unwrap();
+        assert_ne!(follower.data_version().unwrap(), original_db_version);
+        assert_eq!(writer.publication_version().unwrap(), initial);
+        assert_eq!(follower.publication_version().unwrap(), initial);
+
+        writer
+            .apply_batch(source, Some((1, 100)), &[item(10)], &checkpoint(200), &[])
+            .unwrap();
+        let priced = writer.publication_version().unwrap();
+        assert_ne!(priced, initial);
+        assert_eq!(follower.publication_version().unwrap(), priced);
+
+        writer.set_meta("importing", "1").unwrap();
+        let importing = follower.publication_version().unwrap();
+        assert_ne!(importing, priced);
+        writer.set_meta("importing", "1").unwrap();
+        assert_eq!(follower.publication_version().unwrap(), importing);
+        writer
+            .record_issue(&StoreIssue {
+                category: "source_read".into(),
+                message: "test issue".into(),
+                path: Some(source.to_string_lossy().into_owned()),
+                offset: None,
+            })
+            .unwrap();
+        let damaged = follower.publication_version().unwrap();
+        assert_ne!(damaged, importing);
+        writer
+            .resolve_issues("/example/source.jsonl", "source_read")
+            .unwrap();
+        let repaired = follower.publication_version().unwrap();
+        assert_ne!(repaired, damaged);
+        writer
+            .resolve_issues("/example/source.jsonl", "source_read")
+            .unwrap();
+        assert_eq!(follower.publication_version().unwrap(), repaired);
     }
 
     #[test]
@@ -1252,7 +1350,7 @@ fn private_directory(path: &Path) -> Result<()> {
         .map_err(|e| format!("protect usage directory: {e}"))
 }
 
-fn validate(connection: &Connection) -> Result<()> {
+fn validate(connection: &Connection) -> Result<i64> {
     let identity: i64 = connection
         .query_row("PRAGMA application_id", [], |r| r.get(0))
         .map_err(sql)?;
@@ -1262,7 +1360,7 @@ fn validate(connection: &Connection) -> Result<()> {
     if identity != APPLICATION_ID {
         return Err("unrecognized usage database; original file preserved".into());
     }
-    if version != SCHEMA_VERSION {
+    if version != 1 && version != SCHEMA_VERSION {
         return Err(format!(
             "unsupported usage database schema {version}; expected {SCHEMA_VERSION}; original file preserved"
         ));
@@ -1278,10 +1376,47 @@ fn validate(connection: &Connection) -> Result<()> {
     if normalizer.as_deref() != Some(NORMALIZER_VERSION) {
         return Err("unsupported usage normalization version; backed-up migration required".into());
     }
-    Ok(())
+    Ok(version)
 }
 
 impl Store {
+    /// A cursor advance or heartbeat cannot change a usage snapshot.
+    pub(super) fn publication_version(&self) -> Result<(bool, i64)> {
+        if let Some(revision) = self.get_meta("usage_publication_revision")? {
+            Ok((
+                true,
+                revision
+                    .parse()
+                    .map_err(|_| "invalid usage publication revision")?,
+            ))
+        } else {
+            // Older writers do not distinguish evidence and cursor writes.
+            self.data_version().map(|version| (false, version))
+        }
+    }
+
+    fn advance_publication(connection: &Connection) -> Result<()> {
+        connection
+            .execute(
+                "INSERT INTO metadata(key,value) VALUES('usage_publication_revision','1')
+             ON CONFLICT(key) DO UPDATE SET value=CAST(metadata.value AS INTEGER)+1",
+                [],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+
+    /// Commit a snapshot-relevant mutation and its revision together.
+    fn publication_write(&self, write: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        let tx = self.connection.unchecked_transaction().map_err(sql)?;
+        let before = tx.total_changes();
+        write(&tx)?;
+        if tx.total_changes() != before {
+            Self::advance_publication(&tx)?;
+        }
+        tx.commit().map_err(sql)
+    }
+
     /// Changes committed by another connection (used by reader sidebars).
     pub(super) fn data_version(&self) -> Result<i64> {
         self.connection
@@ -1312,7 +1447,7 @@ impl Store {
         connection
             .busy_timeout(Duration::from_secs(2))
             .map_err(sql)?;
-        validate(&connection)?;
+        let version = validate(&connection)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(sql)?;
@@ -1335,11 +1470,34 @@ impl Store {
             return Err("usage database durability settings were not applied".into());
         }
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-        Ok(Self {
+        let store = Self {
             connection,
             path: path.to_path_buf(),
             _lock: Some(lock),
-        })
+        };
+        if version == 1 {
+            // v2 extends serialized records. Existing rows and checkpoints are
+            // already valid; preserve them even when original logs are gone.
+            store.maintenance_backup("schema-v2")?;
+            let tx = store.connection.unchecked_transaction().map_err(sql)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(sql)?;
+            tx.commit().map_err(sql)?;
+        }
+        // Early v2 writers treated ordinary unmeasured DSH attempts as
+        // persistent failures. Keep their observations and window coverage.
+        store.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key,value) VALUES('usage_publication_revision','0')",
+            [],
+        ).map_err(sql)?;
+        store.publication_write(|tx| {
+            tx.execute(
+                "UPDATE issues SET resolved=1 WHERE resolved=0 AND category='metering' AND message=?1",
+                [super::dsh_event::MISSING_USAGE],
+            ).map_err(sql)?;
+            Ok(())
+        })?;
+        Ok(store)
     }
 
     pub(super) fn open_reader(path: &Path) -> Result<Self> {
@@ -1411,9 +1569,9 @@ impl Store {
             CREATE INDEX events_by_time ON events(ts);
             CREATE TABLE issues(issue_key TEXT PRIMARY KEY, category TEXT NOT NULL, message TEXT NOT NULL, path TEXT, offset INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, occurrences INTEGER NOT NULL DEFAULT 1, resolved INTEGER NOT NULL DEFAULT 0);
             PRAGMA application_id=1413567317;
-            PRAGMA user_version=1;
+            PRAGMA user_version=2;
             COMMIT;") .map_err(sql)?;
-        validate(connection)
+        validate(connection).map(|_| ())
     }
 
     pub(super) fn checkpoint(&self, path: &Path) -> Result<Option<FileCheckpoint>> {
@@ -1438,6 +1596,49 @@ impl Store {
         checkpoint: &FileCheckpoint,
         issues: &[StoreIssue],
     ) -> Result<()> {
+        self.apply_dsh_batch(path, expected, evidence, checkpoint, issues, None)
+    }
+
+    /// The last inherited seed marker can move forward when a fork carries
+    /// another fork's prefix. Retire exactly that session's inherited events.
+    /// Keep the cut so an older copy cannot later resurrect those charges.
+    fn exclude_inherited(tx: &Connection, session: &str, cut: u64) -> Result<()> {
+        let key = format!("dsh_inherited:{session}");
+        let cut = i64::try_from(cut).map_err(|_| "invalid DSH inherited sequence")?;
+        tx.execute(
+            "INSERT INTO metadata(key,value) VALUES(?1,CAST(?2 AS TEXT))
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            WHERE CAST(metadata.value AS INTEGER) < ?2",
+            params![key, cut],
+        )
+        .map_err(sql)?;
+        let mut prefix = json!(["dsh", session]).to_string();
+        prefix.pop(); // Strip the closing bracket. A sequence follows the comma.
+        let lower = format!("{prefix},");
+        let upper = format!("{prefix}-");
+        tx.execute("DELETE FROM events WHERE event_key IN
+            (SELECT event_key FROM observations WHERE event_key>=?1 AND event_key<?2 AND source_offset<=?3)",
+            params![lower, upper, cut]).map_err(sql)?;
+        tx.execute("UPDATE issues SET resolved=1 WHERE category='metering' AND (path,offset) IN
+            (SELECT source_path,source_offset FROM observations WHERE event_key>=?1 AND event_key<?2 AND source_offset<=?3)",
+            params![lower, upper, cut]).map_err(sql)?;
+        tx.execute(
+            "DELETE FROM observations WHERE event_key>=?1 AND event_key<?2 AND source_offset<=?3",
+            params![lower, upper, cut],
+        )
+        .map_err(sql)?;
+        Ok(())
+    }
+
+    pub(super) fn apply_dsh_batch(
+        &self,
+        path: &Path,
+        expected: Option<(u64, u64)>,
+        evidence: &[Evidence],
+        checkpoint: &FileCheckpoint,
+        issues: &[StoreIssue],
+        inherited_cut: Option<(&str, u64)>,
+    ) -> Result<()> {
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
@@ -1445,6 +1646,7 @@ impl Store {
             i64::try_from(checkpoint.generation).map_err(|_| "generation exceeds SQLite range")?;
         let offset = i64::try_from(checkpoint.offset).map_err(|_| "offset exceeds SQLite range")?;
         let transaction = self.connection.unchecked_transaction().map_err(sql)?;
+        let before = transaction.total_changes();
         let path = path.to_string_lossy();
         let current: Option<(i64, i64)> = transaction
             .query_row(
@@ -1458,18 +1660,44 @@ impl Store {
         if current != expected {
             return Err("usage checkpoint changed; batch was not applied".into());
         }
+        if let Some((session, cut)) = inherited_cut {
+            Self::exclude_inherited(&transaction, session, cut)?;
+        }
         let now = crate::time::now_epoch_secs() as i64;
         if current.is_some_and(|(generation, _)| generation != checkpoint.generation) {
             transaction
                 .execute(
-                    "UPDATE issues SET resolved=1 WHERE path=?1 AND category='source_parse'",
+                    "UPDATE issues SET resolved=1 WHERE path=?1 AND category='source_parse' AND resolved=0",
                     [path.as_ref()],
                 )
                 .map_err(sql)?;
         }
         let mut affected = std::collections::BTreeSet::new();
         let mut revision_keys = std::collections::HashSet::new();
+        // A DSH batch belongs to exactly one session file.
+        let inherited: Option<u64> = if let Some(session) = evidence
+            .first()
+            .filter(|e| e.source == "dsh")
+            .and_then(|e| e.session.as_deref())
+        {
+            transaction
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?1",
+                    [format!("dsh_inherited:{session}")],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(sql)?
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| "negative DSH inherited sequence")?
+        } else {
+            None
+        };
         for item in evidence {
+            if inherited.is_some_and(|cut| item.offset <= cut) {
+                continue;
+            }
             let mut related_key = item.related_key.clone();
             let hash = canonical_hash(&item.canonical);
             let existing: Option<i64> = transaction
@@ -1516,7 +1744,11 @@ impl Store {
             if let Some(key) = &related_key {
                 affected.insert(key.clone());
             }
-            if let Some(message) = &item.issue {
+            // A canceled or failed DSH stream can end before the provider
+            // reports counters. Its record still marks the window incomplete.
+            if let Some(message) = &item.issue
+                && !(item.source == "dsh" && message == super::dsh_event::MISSING_USAGE)
+            {
                 Self::issue_on(
                     &transaction,
                     &StoreIssue {
@@ -1655,6 +1887,9 @@ impl Store {
         for issue in issues {
             Self::issue_on(&transaction, issue, now)?;
         }
+        if transaction.total_changes() != before {
+            Self::advance_publication(&transaction)?;
+        }
         #[cfg(test)]
         if std::env::var_os("TAS_USAGE_TEST_CRASH_BEFORE_CURSOR").is_some() {
             // Test only: force dirty pages into WAL, then kill the process
@@ -1685,11 +1920,7 @@ impl Store {
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
-        Self::issue_on(
-            &self.connection,
-            issue,
-            crate::time::now_epoch_secs() as i64,
-        )
+        self.publication_write(|tx| Self::issue_on(tx, issue, crate::time::now_epoch_secs() as i64))
     }
 
     pub(super) fn unresolved_issues(&self) -> Result<Vec<Value>> {
@@ -1721,13 +1952,14 @@ impl Store {
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
-        self.connection
-            .execute(
-                "UPDATE issues SET resolved=1 WHERE path=?1 AND category=?2",
+        self.publication_write(|tx| {
+            tx.execute(
+                "UPDATE issues SET resolved=1 WHERE path=?1 AND category=?2 AND resolved=0",
                 params![path, category],
             )
             .map_err(sql)?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn unresolved_issue_locations(
@@ -1760,13 +1992,14 @@ impl Store {
             return Err("read-only usage database".into());
         }
         let offset = i64::try_from(offset).map_err(|_| "issue offset exceeds SQLite range")?;
-        self.connection
-            .execute(
-                "UPDATE issues SET resolved=1 WHERE category='source_parse' AND path=?1 AND offset=?2",
+        self.publication_write(|tx| {
+            tx.execute(
+                "UPDATE issues SET resolved=1 WHERE category='source_parse' AND path=?1 AND offset=?2 AND resolved=0",
                 params![path, offset],
             )
             .map_err(sql)?;
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn pending_response_count(&self) -> Result<u64> {
@@ -1795,13 +2028,28 @@ impl Store {
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
-        self.connection.execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE metadata.value<>excluded.value",params![key,value]).map_err(sql)?;
+        if matches!(
+            key,
+            "roots"
+                | "inventory_errors"
+                | "inventory_complete"
+                | "importing"
+                | "codex_attribution_since"
+        ) {
+            self.publication_write(|tx| Self::set_meta_on(tx, key, value))
+        } else {
+            Self::set_meta_on(&self.connection, key, value)
+        }
+    }
+
+    fn set_meta_on(connection: &Connection, key: &str, value: &str) -> Result<()> {
+        connection.execute("INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE metadata.value<>excluded.value",params![key,value]).map_err(sql)?;
         Ok(())
     }
 
     /// Runtime attribution is an additive metadata namespace. Keeping source
     /// evidence unchanged preserves replay/deduplication and schema-v1 readers.
-    pub(super) fn import_attribution(&self, now: u64) -> Result<bool> {
+    pub(super) fn import_attribution(&self, now: u64) -> Result<()> {
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
@@ -1811,7 +2059,7 @@ impl Store {
         let directory = crate::usage::attribution::spool(&self.path);
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("read attribution spool: {e}")),
         };
         let ready = entries.filter_map(|entry| match entry {
@@ -1821,42 +2069,43 @@ impl Store {
             Ok(_) => None,
             Err(error) => Some(Err(error.to_string())),
         });
-        let mut changed = false;
         for path in ready.take(256) {
             let path = path?;
             let incoming = crate::usage::attribution::read(&path)?;
             self.store_attribution(&incoming)?;
-            changed = true;
             fs::remove_file(&path).map_err(|e| format!("remove imported observation: {e}"))?;
         }
-        Ok(changed)
+        Ok(())
     }
 
     fn store_attribution(&self, incoming: &crate::usage::attribution::Observation) -> Result<()> {
         if !incoming.valid() {
             return Err("invalid runtime observation".into());
         }
-        let transaction = self.connection.unchecked_transaction().map_err(sql)?;
-        let key = incoming.key();
-        let mut observation = match self.get_meta(&key)? {
-            Some(raw) => serde_json::from_str::<crate::usage::attribution::Observation>(&raw)
-                .map_err(|_| "invalid stored runtime observation")?,
-            None => incoming.clone(),
-        };
-        observation.merge(incoming);
-        self.set_meta(
-            &key,
-            &serde_json::to_string(&observation).map_err(|e| e.to_string())?,
-        )?;
-        let since = self
-            .get_meta("codex_attribution_since")?
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(incoming.observed_at);
-        self.set_meta(
-            "codex_attribution_since",
-            &since.min(incoming.observed_at).to_string(),
-        )?;
-        transaction.commit().map_err(sql)
+        self.publication_write(|tx| {
+            let key = incoming.key();
+            let mut observation = match self.get_meta(&key)? {
+                Some(raw) => serde_json::from_str::<crate::usage::attribution::Observation>(&raw)
+                    .map_err(|_| "invalid stored runtime observation")?,
+                None => incoming.clone(),
+            };
+            observation.merge(incoming);
+            Self::set_meta_on(
+                tx,
+                &key,
+                &serde_json::to_string(&observation).map_err(|e| e.to_string())?,
+            )?;
+            let since = self
+                .get_meta("codex_attribution_since")?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(incoming.observed_at);
+            Self::set_meta_on(
+                tx,
+                "codex_attribution_since",
+                &since.min(incoming.observed_at).to_string(),
+            )?;
+            Ok(())
+        })
     }
 
     /// Exact runtime identity only: never apply the historical creator-account fallback.
@@ -1870,6 +2119,18 @@ impl Store {
         Ok((observation.valid() && observation.runtime == "daemon")
             .then_some(observation.account)
             .flatten())
+    }
+
+    /// Indexed probe for records that become visible when the observation
+    /// second closes. All usage windows have an exclusive upper bound.
+    pub(super) fn has_events_at(&self, second: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE ts=?1)",
+                [second],
+                |row| row.get(0),
+            )
+            .map_err(sql)
     }
 
     pub(super) fn visit_records(
@@ -1912,6 +2173,7 @@ impl Store {
                 }
                 visit(Record {
                     codex: usage.codex,
+                    dsh: usage.dsh,
                     ts: usage.ts,
                     family: usage.family,
                     tokens: usage.tokens,
@@ -1946,6 +2208,7 @@ impl Store {
     }
 
     pub(super) fn status(&self) -> Result<Value> {
+        let schema = validate(&self.connection)?;
         let events: i64 = self
             .connection
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
@@ -1959,9 +2222,9 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM source_files", [], |r| r.get(0))
             .map_err(sql)?;
         let storage = self.storage_metrics()?;
-        let (accounts, unattributed_events) = self.codex_account_counts()?;
+        let (accounts, unattributed_events, dsh) = self.usage_counts()?;
         Ok(
-            json!({"schema":SCHEMA_VERSION,"normalizer_version":NORMALIZER_VERSION,"sqlite":rusqlite::version(),"database":self.path,"collector_active":self.collector_active()?,"events":events,"observations":observations,"files":files,"storage":storage,"last_success":self.get_meta("last_success")?,"importing":self.get_meta("importing")?,"roots":self.get_meta("roots")?,"heartbeat":self.get_meta("heartbeat")?,"pending_responses":self.pending_responses()?,"pending_response_count":self.pending_response_count()?,"unresolved_parent_count":self.unresolved_parent_count()?,"unresolved_issues":self.issue_count()?,"issues":self.unresolved_issues()?,"accounts":accounts,"unattributed_events":unattributed_events,"runtime_attribution":self.attribution_status()?}),
+            json!({"schema":schema,"normalizer_version":NORMALIZER_VERSION,"sqlite":rusqlite::version(),"database":self.path,"collector_active":self.collector_active()?,"events":events,"observations":observations,"files":files,"storage":storage,"last_success":self.get_meta("last_success")?,"importing":self.get_meta("importing")?,"roots":self.get_meta("roots")?,"heartbeat":self.get_meta("heartbeat")?,"pending_responses":self.pending_responses()?,"pending_response_count":self.pending_response_count()?,"unresolved_parent_count":self.unresolved_parent_count()?,"unresolved_issues":self.issue_count()?,"issues":self.unresolved_issues()?,"accounts":accounts,"unattributed_events":unattributed_events,"dsh":dsh,"runtime_attribution":self.attribution_status()?}),
         )
     }
 
@@ -1984,10 +2247,16 @@ impl Store {
     }
 
     /// Effective account counts, including runtime overrides and unknowns.
-    fn codex_account_counts(&self) -> Result<(BTreeMap<String, i64>, i64)> {
+    fn usage_counts(&self) -> Result<(BTreeMap<String, i64>, i64, Value)> {
         let mut accounts = BTreeMap::new();
         let mut unattributed = 0;
+        let mut imported = 0_u64;
+        let mut unpriced = 0_u64;
         self.visit_records(i64::MIN, i64::MAX, |record| {
+            if record.dsh.is_some() {
+                imported += 1;
+                unpriced += u64::from(record.deepseek_rates().is_none());
+            }
             if let Some(meta) = record.codex {
                 if let Some(account) = meta.account {
                     *accounts.entry(account).or_insert(0) += 1;
@@ -1996,7 +2265,21 @@ impl Store {
                 }
             }
         })?;
-        Ok((accounts, unattributed))
+        let unassigned: i64 = self
+            .connection
+            .query_row(
+                "SELECT COUNT(DISTINCT o.event_key) FROM observations o
+             WHERE o.event_key >= '[\"dsh\",' AND o.event_key < '[\"dsh\"-'
+             AND NOT EXISTS(SELECT 1 FROM events e WHERE e.event_key=o.event_key)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        Ok((
+            accounts,
+            unattributed,
+            json!({"imported":imported,"unpriced":unpriced,"unassigned":unassigned}),
+        ))
     }
 
     /// Aggregate-only sizing evidence for status and isolated benchmarks. This
@@ -2132,7 +2415,7 @@ impl Store {
             writeln!(
                 writer,
                 "{}",
-                json!({"format":"tmux-agent-sidebar-usage","version":1,"schema":SCHEMA_VERSION,"normalizer_version":NORMALIZER_VERSION})
+                json!({"format":"tmux-agent-sidebar-usage","version":1,"schema":validate(&transaction)?,"normalizer_version":NORMALIZER_VERSION})
             )
             .map_err(|e| e.to_string())?;
             let mut statement = transaction
@@ -2204,6 +2487,15 @@ impl Store {
         if self._lock.is_none() {
             return Err("collector busy: purge requires the maintenance lock".into());
         }
+        let path = self.maintenance_backup("purge")?;
+        let transaction = self.connection.unchecked_transaction().map_err(sql)?;
+        transaction.execute_batch("DELETE FROM events;DELETE FROM observations;DELETE FROM source_files;DELETE FROM issues;DELETE FROM metadata WHERE key NOT IN ('normalizer_version','usage_publication_revision');").map_err(sql)?;
+        Self::advance_publication(&transaction)?;
+        transaction.commit().map_err(sql)?;
+        Ok(path)
+    }
+
+    fn maintenance_backup(&self, operation: &str) -> Result<PathBuf> {
         let backups = self
             .path
             .parent()
@@ -2211,14 +2503,11 @@ impl Store {
             .join("backups");
         private_directory(&backups)?;
         let path = backups.join(format!(
-            "usage-before-purge-{}-{}.sqlite3",
+            "usage-before-{operation}-{}-{}.sqlite3",
             crate::time::now_epoch_millis(),
             std::process::id()
         ));
         self.backup(&path)?;
-        let transaction = self.connection.unchecked_transaction().map_err(sql)?;
-        transaction.execute_batch("DELETE FROM events;DELETE FROM observations;DELETE FROM source_files;DELETE FROM issues;DELETE FROM metadata WHERE key<>'normalizer_version';").map_err(sql)?;
-        transaction.commit().map_err(sql)?;
         Ok(path)
     }
 }

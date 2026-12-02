@@ -66,6 +66,17 @@ impl AppState {
         window_active: bool,
         mut sessions: Vec<SessionInfo>,
     ) {
+        if self.quota_enabled {
+            // Use hook/plugin state before reply review and grouping adjust
+            // the display. This also includes panes outside the focus group.
+            self.usage.pane_activity.publish(
+                sessions
+                    .iter()
+                    .flat_map(|session| &session.windows)
+                    .flat_map(|window| &window.panes),
+                &self.usage.activity,
+            );
+        }
         let was_sidebar_focused = self.focus_state.sidebar_focused;
         let previous_focused_pane_id = self.focus_state.focused_pane_id.clone();
         let observed_focused_pane = if sidebar_focused || !window_active {
@@ -254,32 +265,7 @@ impl AppState {
             }
         }
         self.refresh_activity_data();
-        self.request_usage_scan_on_agent_activity();
         window_active
-    }
-
-    /// Ask the DeepSeek scanner to re-check its files when an agent finishes a
-    /// turn.
-    ///
-    /// The `Stop` hook already records completion as a pane status transition,
-    /// so routing the trigger through the pane state the sidebar polls every
-    /// second needs no new hook-to-sidebar channel, no PID lookup, and no
-    /// signal. The scanner skips files whose `(mtime, size)` did not move, so a
-    /// spurious transition costs one stat sweep.
-    fn request_usage_scan_on_agent_activity(&mut self) {
-        let newest = self
-            .repo_groups
-            .iter()
-            .flat_map(|group| group.panes.iter())
-            .filter_map(|(pane, _)| pane.status_changed_at)
-            .max()
-            .unwrap_or(0);
-        if newest > self.usage.last_status_stamp {
-            self.usage.last_status_stamp = newest;
-            self.usage
-                .force
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Cache a completed native-title scan and update the current pane rows.
@@ -1344,6 +1330,102 @@ mod tests {
     }
 
     // ─── publish_quota_agent_activity ───────────────────────────────
+
+    #[test]
+    fn metered_agents_publish_session_activity_without_waking_quota() {
+        use crate::usage::{Source, activity::SessionActivity};
+        use std::sync::atomic::Ordering::Relaxed;
+        let _guard = tmux::test_mock::install();
+        for (agent, source) in [
+            (AgentType::Codex, Some(Source::Codex)),
+            (AgentType::Claude, Some(Source::Claude)),
+            (AgentType::Dsh, Some(Source::Dsh)),
+            (AgentType::Kimi, None),
+            (AgentType::OpenCode, None),
+        ] {
+            let mut state = AppState::new("%sidebar".into());
+            state.quota_enabled = true;
+            let mut pane = pane_with_session("%1", "session");
+            pane.agent = agent;
+            pane.status_changed_at = Some(42);
+            state.apply_session_snapshot(false, true, test_session(vec![pane.clone()]));
+            assert_eq!(
+                state.usage.activity.take(),
+                source.map(|source| vec![SessionActivity {
+                    source,
+                    session: Some("session".into()),
+                    active: true,
+                }])
+            );
+            state.apply_session_snapshot(false, true, test_session(vec![pane.clone()]));
+            assert!(state.usage.activity.take().is_none());
+            pane.status = PaneStatus::Idle;
+            state.apply_session_snapshot(false, true, test_session(vec![pane]));
+            assert_eq!(
+                state.usage.activity.take(),
+                source.map(|source| vec![SessionActivity {
+                    source,
+                    session: Some("session".into()),
+                    active: false,
+                }])
+            );
+            assert!(!state.usage.force.load(Relaxed));
+            assert!(!state.quota_force_refresh.load(Relaxed));
+        }
+    }
+
+    #[test]
+    fn usage_activity_keeps_final_checks_and_coalesces_duplicate_panes() {
+        let _guard = tmux::test_mock::install();
+        let mut state = AppState::new("%sidebar".into());
+        state.quota_enabled = true;
+        let mut active = pane_with_session("%1", "shared");
+        let duplicate = pane_with_session("%2", "shared");
+        state.apply_session_snapshot(
+            false,
+            true,
+            test_session(vec![active.clone(), duplicate.clone()]),
+        );
+
+        active.status = PaneStatus::Idle;
+        state.apply_session_snapshot(false, true, test_session(vec![duplicate, active.clone()]));
+        let updates = state.usage.activity.take().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].active);
+
+        // Another session is selected and a short turn finishes while the
+        // worker is busy. Both sessions still receive their final check.
+        let new = pane_with_session("%1", "new");
+        state.apply_session_snapshot(false, true, test_session(vec![new.clone()]));
+        state.apply_session_snapshot(
+            false,
+            true,
+            test_session(vec![PaneInfo {
+                status: PaneStatus::Idle,
+                ..new
+            }]),
+        );
+        let mut updates = state.usage.activity.take().unwrap();
+        updates.sort_by(|a, b| a.session.cmp(&b.session));
+        assert_eq!(
+            updates
+                .iter()
+                .map(|u| (u.session.as_deref(), u.active))
+                .collect::<Vec<_>>(),
+            [(Some("new"), false), (Some("shared"), false)]
+        );
+
+        // A short turn can begin and end between pane polls. The hook's
+        // changed timestamp still requests a check even if status is equal.
+        let mut same = pane_with_session("%1", "new");
+        same.status = PaneStatus::Idle;
+        same.status_changed_at = Some(100);
+        state.apply_session_snapshot(false, true, test_session(vec![same]));
+        let updates = state.usage.activity.take().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(!updates[0].active);
+        assert_eq!(updates[0].session.as_deref(), Some("new"));
+    }
 
     #[test]
     fn quota_activity_tracks_each_subscriptions_own_active_agent() {

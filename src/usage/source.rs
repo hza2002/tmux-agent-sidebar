@@ -38,6 +38,7 @@ pub(super) fn parse_line(
     match source {
         Source::Codex => codex(&v, path, context, out, incomplete),
         Source::Claude => claude(&v, out, incomplete),
+        Source::Dsh => {} // DSH fixtures exercise the durable v4 reader.
     }
 }
 
@@ -150,6 +151,7 @@ fn codex(v: &Value, path: &Path, c: &mut Context, out: &mut Vec<Record>, incompl
             });
             out.push(Record {
                 codex: meta,
+                dsh: None,
                 ts,
                 family: family_for(&c.model),
                 tokens,
@@ -200,6 +202,7 @@ fn claude(v: &Value, out: &mut Vec<Record>, incomplete: &mut bool) {
         .unwrap_or_else(|| format!("{}|{}|{:?}", v["timestamp"], model, tokens));
     out.push(Record {
         codex: None,
+        dsh: None,
         ts,
         family: family_for(model),
         tokens,

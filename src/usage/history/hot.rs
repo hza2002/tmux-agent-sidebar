@@ -6,14 +6,17 @@ const HEAD_BYTES: u64 = 64 * 1024;
 const READ_BYTES: u64 = 256 * 1024;
 const BOOTSTRAP_BYTES: u64 = 4 * 1024 * 1024;
 const RECENT: u64 = 15 * 60;
+const MAX_RECOVERY_ENTRIES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct HotFiles {
     files: Vec<Tail>,
+    recovery_dirs: std::collections::HashMap<PathBuf, schedule::Stamp>,
 }
 struct Tail {
     source: SourceFile,
     cursor: Option<Cursor>,
+    pending: bool,
 }
 struct Cursor {
     stamp: (u64, u64, i64, i64, u64),
@@ -26,11 +29,16 @@ struct Cursor {
     waiting_for_append: bool,
 }
 
+enum TailRead {
+    Idle,
+    Deferred,
+    Read(Vec<evidence::QuotaCandidate>),
+}
+
 impl HotFiles {
-    pub(super) fn discover(&mut self, files: &[SourceFile], now: u64) {
-        // Keep known recent files even when idle; discovery refreshes this bounded set.
+    pub(super) fn discover<'a>(&mut self, files: impl Iterator<Item = &'a SourceFile>, now: u64) {
+        // Retain a bounded set for no-hook, read-only quota recovery.
         let selected: Vec<_> = files
-            .iter()
             .filter(|f| matches!(f.source, Source::Codex))
             .filter(|f| {
                 now.saturating_sub(f.modified.max(0) as u64) <= RECENT
@@ -54,53 +62,174 @@ impl HotFiles {
                     Tail {
                         source,
                         cursor: None,
+                        pending: true,
                     }
                 }
             })
             .collect();
     }
 
+    pub(super) fn recover(&mut self, live_root: Option<&Path>, now: u64) {
+        for tail in &mut self.files {
+            tail.pending = true;
+        }
+        let Some(root) = live_root else {
+            return;
+        };
+        // New sessions created without a pane event appear in the local-date
+        // rollout directories. Check just today and yesterday, and only walk
+        // a directory when its entries can have changed.
+        let now_secs = now as i64;
+        let day_before = super::super::local_day_start(now_secs).saturating_sub(1);
+        let mut dirs = std::collections::HashMap::with_capacity(2);
+        let mut recent = Vec::new();
+        for time in [now_secs, day_before] {
+            let Some(path) = recovery_directory(root, time) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let current = stamp(&meta);
+            if self.recovery_dirs.get(&path) != Some(&current) {
+                let Ok(entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for entry in entries.take(MAX_RECOVERY_ENTRIES).flatten() {
+                    let path = entry.path();
+                    if !entry.file_name().to_str().is_some_and(|name| {
+                        name.starts_with("rollout-") && name.ends_with(".jsonl")
+                    }) {
+                        continue;
+                    }
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && meta.is_file()
+                        && now.saturating_sub(meta.mtime().max(0) as u64) <= RECENT
+                    {
+                        recent.push(SourceFile {
+                            source: Source::Codex,
+                            path,
+                            modified: meta.mtime(),
+                        });
+                    }
+                }
+            }
+            dirs.insert(path, current);
+        }
+        self.recovery_dirs = dirs;
+        recent.sort_unstable_by_key(|file| std::cmp::Reverse(file.modified));
+        recent.truncate(MAX_FILES);
+        self.mark_changed(&recent, true);
+    }
+
+    pub(super) fn mark_changed(&mut self, files: &[SourceFile], admit: bool) {
+        for source in files.iter().filter(|file| file.source == Source::Codex) {
+            if let Some(tail) = self
+                .files
+                .iter_mut()
+                .find(|tail| tail.source.path == source.path)
+            {
+                tail.source.modified = source.modified;
+                tail.pending = true;
+            } else if admit {
+                // An active resumed session can be older than the bounded
+                // startup set. Admit that path before waiting for discovery.
+                if self.files.len() == MAX_FILES {
+                    let oldest = self
+                        .files
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, tail)| (tail.pending, tail.source.modified))
+                        .map(|(index, _)| index)
+                        .expect("quota tail set is full");
+                    self.files.swap_remove(oldest);
+                }
+                self.files.push(Tail {
+                    source: source.clone(),
+                    cursor: None,
+                    pending: true,
+                });
+            }
+        }
+    }
+
     pub(super) fn poll(&mut self, quota: &mut QuotaCandidates) -> Vec<SourceFile> {
         let mut changed = Vec::new();
         // Startup/replacement reads share one 4 MiB budget across all files.
         let mut bootstrap_remaining = BOOTSTRAP_BYTES;
-        for tail in &mut self.files {
+        for tail in self.files.iter_mut().filter(|tail| tail.pending) {
             match tail.read_bounded(&mut bootstrap_remaining) {
-                Ok(Some(candidates)) => {
+                Ok(TailRead::Read(candidates)) => {
                     quota.accept(candidates, crate::time::now_epoch_millis());
                     changed.push(tail.source.clone());
+                    tail.pending = tail.cursor.as_ref().is_some_and(|cursor| {
+                        cursor.offset < cursor.stamp.4 && !cursor.waiting_for_append
+                    });
                 }
-                Ok(None) => {}
+                Ok(TailRead::Deferred) => {}
+                Ok(TailRead::Idle) => tail.pending = false,
                 Err(_) => {
                     tail.cursor = None;
+                    tail.pending = false;
                 }
             }
         }
         // An unreadable large file must not consume every startup budget first.
-        if !self.files.is_empty() {
+        if self.files.iter().any(|tail| tail.pending) {
             self.files.rotate_left(1);
         }
         changed
     }
 }
 
+fn recovery_directory(root: &Path, time: i64) -> Option<PathBuf> {
+    // Codex names rollout directories with local calendar dates.
+    let instant = time as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let tm = unsafe {
+        if libc::localtime_r(&instant, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        tm.assume_init()
+    };
+    Some(
+        root.join(format!("{:04}", tm.tm_year + 1900))
+            .join(format!("{:02}", tm.tm_mon + 1))
+            .join(format!("{:02}", tm.tm_mday)),
+    )
+}
+
 impl Tail {
     #[cfg(test)]
     fn read(&mut self) -> Result<Option<Vec<evidence::QuotaCandidate>>, String> {
         let mut remaining = BOOTSTRAP_BYTES;
-        self.read_bounded(&mut remaining)
+        match self.read_bounded(&mut remaining)? {
+            TailRead::Read(candidates) => Ok(Some(candidates)),
+            _ => Ok(None),
+        }
     }
 
-    fn read_bounded(
-        &mut self,
-        bootstrap_remaining: &mut u64,
-    ) -> Result<Option<Vec<evidence::QuotaCandidate>>, String> {
-        let mut file = File::open(&self.source.path).map_err(|e| e.to_string())?;
-        let current = stamp(&file.metadata().map_err(|e| e.to_string())?);
+    fn read_bounded(&mut self, bootstrap_remaining: &mut u64) -> Result<TailRead, String> {
+        let metadata = fs::symlink_metadata(&self.source.path).map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("Invalid quota source artifact".into());
+        }
+        let current = stamp(&metadata);
         if self.cursor.as_ref().is_some_and(|cursor| {
             cursor.stamp == current && (cursor.offset == current.4 || cursor.waiting_for_append)
         }) {
-            return Ok(None);
+            return Ok(TailRead::Idle);
+        }
+        let cost = current.4.min(BOOTSTRAP_BYTES);
+        if self.cursor.is_none() && cost > *bootstrap_remaining {
+            return Ok(TailRead::Deferred);
+        }
+        let mut file = open_source(&self.source.path).map_err(|e| e.to_string())?;
+        if stamp(&file.metadata().map_err(|e| e.to_string())?) != current {
+            return Err("Quota source changed while opening".into());
         }
         let append = if let Some(cursor) = &self.cursor {
             current.0 == cursor.stamp.0
@@ -119,9 +248,8 @@ impl Tail {
         };
         let read_limit = if append { READ_BYTES } else { BOOTSTRAP_BYTES };
         if !append {
-            let cost = current.4.min(BOOTSTRAP_BYTES);
             if cost > *bootstrap_remaining {
-                return Ok(None);
+                return Ok(TailRead::Deferred);
             }
             *bootstrap_remaining -= cost;
             file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -197,7 +325,8 @@ impl Tail {
             cursor.offset += line.len() as u64;
         }
         let after = stamp(&file.metadata().map_err(|e| e.to_string())?);
-        let path_stamp = stamp(&fs::metadata(&self.source.path).map_err(|e| e.to_string())?);
+        let path_stamp =
+            stamp(&fs::symlink_metadata(&self.source.path).map_err(|e| e.to_string())?);
         if after.0 != current.0
             || after.1 != current.1
             || after.4 < current.4
@@ -215,7 +344,7 @@ impl Tail {
             cursor.offset.saturating_sub(512),
             cursor.offset.min(512) as usize,
         )?;
-        Ok(Some(candidates))
+        Ok(TailRead::Read(candidates))
     }
 }
 
@@ -252,6 +381,7 @@ mod tests {
                 modified: crate::time::now_epoch_secs() as i64,
             },
             cursor: None,
+            pending: true,
         }
     }
     #[test]
@@ -455,8 +585,9 @@ mod tests {
         assert_eq!(urgent.len(), 1);
         assert_eq!(ordinary.len(), 3);
         // Even an exhausted time budget permits one batch in each independent queue.
-        scan_queue(&db, &mut urgent, Duration::ZERO).unwrap();
-        scan_queue(&db, &mut ordinary, Duration::ZERO).unwrap();
+        let mut scheduler = schedule::Scheduler::default();
+        scan_queue(&db, &mut urgent, &mut scheduler, Duration::ZERO).unwrap();
+        scan_queue(&db, &mut ordinary, &mut scheduler, Duration::ZERO).unwrap();
         assert!(db.checkpoint(&paths[3]).unwrap().is_some());
         assert!(db.checkpoint(&paths[0]).unwrap().is_some());
         merge_inventory(&mut ordinary, vec![tail(&paths[0]).source]);
@@ -534,6 +665,7 @@ mod tests {
         long_turn_file(&second, 3 * 1024 * 1024);
         let mut hot = HotFiles {
             files: vec![tail(&first), tail(&second)],
+            ..Default::default()
         };
         let mut candidates = QuotaCandidates::default();
         let changed = hot.poll(&mut candidates);
@@ -554,6 +686,7 @@ mod tests {
         long_turn_file(&good, 3 * 1024 * 1024);
         let mut hot = HotFiles {
             files: vec![tail(&broken), tail(&good)],
+            ..Default::default()
         };
         let mut candidates = QuotaCandidates::default();
         assert!(hot.poll(&mut candidates).is_empty());
@@ -593,9 +726,65 @@ mod tests {
             .collect();
         let mut hot = HotFiles::default();
         let now = crate::time::now_epoch_secs();
-        hot.discover(&files, now);
+        hot.discover(files.iter(), now);
         assert_eq!(hot.files.len(), MAX_FILES);
-        hot.discover(&files, now + RECENT + 1);
+        hot.discover(files.iter(), now + RECENT + 1);
         assert_eq!(hot.files.len(), MAX_FILES);
+    }
+
+    #[test]
+    fn quota_tail_stays_idle_until_scheduled_and_recovers_without_a_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let now = crate::time::now_epoch_secs();
+        let path = temp.path().join("session.jsonl");
+        fs::write(&path, format!("{}{}", header(false), turn("first"))).unwrap();
+        let file = tail(&path).source;
+        let mut hot = HotFiles::default();
+        hot.discover([&file].into_iter(), now);
+        let mut quota_candidates = QuotaCandidates::default();
+        assert_eq!(hot.poll(&mut quota_candidates).len(), 1);
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(writer, "{}", quota("2026-11-04T00:00:12Z", 30)).unwrap();
+        // The ordinary one-second tick does no idle quota tail work.
+        assert!(hot.poll(&mut quota_candidates).is_empty());
+        hot.mark_changed(&[file], true);
+        assert_eq!(hot.poll(&mut quota_candidates).len(), 1);
+        assert!(hot.poll(&mut quota_candidates).is_empty());
+
+        let live_root = temp.path().join("sessions");
+        let day = recovery_directory(&live_root, now as i64).unwrap();
+        fs::create_dir_all(&day).unwrap();
+        let created = day.join(format!("rollout-2026-11-04T00-00-30-{SESSION}.jsonl"));
+        fs::write(
+            &created,
+            format!(
+                "{}{}{}",
+                header(false),
+                turn("new-session"),
+                quota("2026-11-04T00:00:31Z", 25),
+            ),
+        )
+        .unwrap();
+        hot.recover(Some(&live_root), now);
+        let changed = hot.poll(&mut quota_candidates);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path, created);
+        hot.recover(Some(&live_root), now);
+        assert!(hot.poll(&mut quota_candidates).is_empty());
+    }
+
+    #[test]
+    fn hot_queue_overflow_keeps_every_changed_file() {
+        let files: Vec<_> = (0..MAX_FILES * 2)
+            .map(|index| tail(Path::new(&format!("{index}.jsonl"))).source)
+            .collect();
+        let mut ordinary = VecDeque::new();
+        let mut urgent = VecDeque::new();
+        enqueue_hot(&mut ordinary, &mut urgent, files.clone());
+        assert_eq!(urgent.len(), MAX_FILES);
+        assert_eq!(ordinary.len(), MAX_FILES);
+        for (actual, expected) in urgent.iter().chain(&ordinary).zip(&files) {
+            assert_eq!(actual.path, expected.path);
+        }
     }
 }
