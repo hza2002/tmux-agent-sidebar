@@ -311,9 +311,14 @@ fn fanout_emits_one_stop_response_and_stop_does_not_bootstrap() {
     stop_response(tmux.hook(&unavailable, "stop", A, "t0"));
     assert_eq!(tmux.option(&tmux.first, "@pane_agent"), "");
     assert_eq!(tmux.option(&tmux.second, "@pane_agent"), "");
-    tmux.hook(&unavailable, "user-prompt-submit", A, "t1");
+    let submit = tmux.hook(&unavailable, "user-prompt-submit", A, "t1");
     for pane in [&tmux.first, &tmux.second] {
-        assert_eq!(tmux.option(pane, "@pane_session_id"), A);
+        assert_eq!(
+            tmux.option(pane, "@pane_session_id"),
+            A,
+            "pane {pane}: {}",
+            String::from_utf8_lossy(&submit.stderr)
+        );
         assert_eq!(tmux.option(pane, "@pane_turn_id"), "t1");
     }
     stop_response(tmux.hook(&unavailable, "stop", A, "t1"));

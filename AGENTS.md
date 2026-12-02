@@ -73,12 +73,13 @@ feature's history.
 
 ```bash
 ./scripts/verify.sh quick       # format check + clippy
+./scripts/verify.sh test        # quick checks + isolated tests + real-tmux tests
 ./scripts/verify.sh full        # isolated tests + real-tmux lifecycle tests + quick checks + release build
 ./scripts/fork-delta.sh         # report divergence from upstream/main
 ```
 
-CI runs `cargo test`, `cargo clippy`, and `cargo fmt --check`. Before every
-commit, run `cargo fmt`; the verifier intentionally does not modify files.
+CI runs `./scripts/verify.sh test`. Before every commit, run `cargo fmt`.
+The verifier intentionally does not modify files.
 After implementation, `./scripts/verify.sh full` includes the required release
 build.
 

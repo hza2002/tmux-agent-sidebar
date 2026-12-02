@@ -6,17 +6,20 @@ Use the repository wrapper instead of assembling commands ad hoc:
 
 ```bash
 ./scripts/verify.sh quick
+./scripts/verify.sh test
 ./scripts/verify.sh full
 ```
 
-`quick` runs a formatting check and strict Clippy. `full` additionally runs the
+`quick` runs a formatting check and strict Clippy. `test` additionally runs the
 test suite with `TMUX` and `TMUX_PANE` removed and private tmux, temporary-file,
-XDG data/state, Codex home, and activity-log directories, then runs the `#[ignore]`d
-`tests/sidebar_lifecycle_tests.rs` cases against a real tmux server on an
-isolated socket (they catch tmux output-format drift that mocked parsers
-cannot), then the ignored `tests/codex_daemon_routing_tests.rs` suite against
-private tmux servers and fake Unix WebSocket daemons, then builds the release
-binary. The Codex suite uses no real model or developer daemon.
+XDG data/state, Codex home, and activity-log directories. It then runs the
+ignored sidebar lifecycle, Codex routing, and dsh snapshot suites with private
+tmux servers. The routing fixtures use fake
+Unix WebSocket daemons, and the dsh fixtures use synthetic Node owners.
+`full` also builds the release binary.
+
+CI runs the `test` mode on Linux. Both `test` and `full` require tmux, lsof,
+and Node 24.9 or newer.
 
 This isolation is mandatory. Some state and input tests exercise code paths that
 can select panes or persist tmux options in production. Unit-test command shims
