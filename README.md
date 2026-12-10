@@ -93,6 +93,7 @@ runtime lane.
   tmux-agent-sidebar setup kimi
   ```
 
+- **Antigravity CLI (macOS)** — connect the [status-line bridge](docs/agy-integration.md) and start a new TUI.
 - **dsh-TUI** — install the native observer with the Node installation that owns dsh, then restart affected TUIs. See [dsh installation and compatibility](docs/dsh-integration.md).
 
   ```sh

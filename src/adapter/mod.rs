@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub(crate) mod agy;
 pub mod claude;
 pub mod codex;
 pub(crate) mod dsh;

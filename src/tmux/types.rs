@@ -119,6 +119,7 @@ pub enum AgentType {
     Kimi,
     OpenCode,
     Dsh,
+    Agy,
     #[allow(dead_code)]
     Unknown,
 }
@@ -147,6 +148,7 @@ impl AgentType {
             CODEX_AGENT => Some(Self::Codex),
             KIMI_AGENT => Some(Self::Kimi),
             OPENCODE_AGENT => Some(Self::OpenCode),
+            "agy" => Some(Self::Agy),
             DSH_AGENT => Some(Self::Dsh),
             _ => None,
         }
@@ -158,6 +160,7 @@ impl AgentType {
             Self::Codex => CODEX_AGENT,
             Self::Kimi => KIMI_AGENT,
             Self::OpenCode => OPENCODE_AGENT,
+            Self::Agy => "agy",
             Self::Dsh => DSH_AGENT,
             Self::Unknown => "unknown",
         }

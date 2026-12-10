@@ -64,6 +64,8 @@ pub(super) mod pane_line_field {
     pub const COMPLETED_TURN_ID: usize = 27;
     pub const BACKGROUND_TASKS: usize = 28;
     pub const DSH_STATE: usize = 29;
+    #[cfg(target_os = "macos")]
+    pub const AGY_STATE: usize = 30;
     pub const STATUS_CHANGED_AT: usize = 22; // absolute 28 (@pane_status_changed_at)
     /// Minimum number of fields the pane-line suffix must contain.
     /// Equals `session_line_field::MIN_FIELDS - PANE_LINE_OFFSET`.
@@ -111,6 +113,7 @@ fn pane_format() -> String {
         q(PANE_COMPLETED_TURN_ID),
         q(PANE_BACKGROUND_TASKS),
         q(super::PANE_DSH_STATE),
+        q(super::PANE_AGY_STATE),
     ]
     .join("|")
 }
@@ -460,6 +463,24 @@ fn parse_pane_fields_with_processes(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if agent == AgentType::Agy {
+        let pane = &parts[pane_line_field::PANE_ID];
+        let raw = parts.get(pane_line_field::AGY_STATE)?;
+        let owner_alive = || crate::adapter::agy::owner_alive(raw, pane_pid);
+        if !owner_alive() {
+            if let Ok(_guard) =
+                crate::pane_lock::PaneHookLock::acquire(pane, Some(std::time::Instant::now()))
+                && super::get_pane_option_value(pane, super::PANE_AGY_STATE) == *raw
+                && super::get_pane_option_value(pane, PANE_AGENT) == "agy"
+                && !owner_alive()
+            {
+                clear_agent_pane_state(pane);
+            }
+            return None;
+        }
+    }
+
     if agent == AgentType::Dsh
         && let Some(processes) = process_snapshot
     {
@@ -518,7 +539,7 @@ fn parse_pane_fields_with_processes(
         pane_active: parts[pane_line_field::PANE_ACTIVE] == "1",
         status: PaneStatus::from_label(&parts[pane_line_field::PANE_STATUS]),
         attention: !parts[pane_line_field::PANE_ATTENTION].is_empty(),
-        session_name: if matches!(agent, AgentType::OpenCode | AgentType::Dsh)
+        session_name: if matches!(agent, AgentType::OpenCode | AgentType::Dsh | AgentType::Agy)
             && session_id.is_some()
         {
             crate::session::clean_title(&parts[pane_line_field::NAME]).unwrap_or_default()

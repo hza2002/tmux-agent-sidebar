@@ -609,3 +609,13 @@ receiver-owned read/review state while a question overlays a completed reply;
 it is not a second session store. Both options clear with agent state.
 The existing bulk process scan includes process start times so a dead/reused
 owner is removed without a per-pane process probe. See [dsh integration](dsh-integration.md).
+
+### Antigravity selected conversation (macOS)
+
+The official status line sends the selected parent state to `hook agy snapshot`.
+The receiver compares the semantic selection and kernel owner in
+`@pane_agy_state` before writing. Resize, quota and child-only changes leave
+the pane untouched. Approval marks the pane waiting until the explicit flag
+clears. Idle does not create an unread reply. Refresh validates the bound
+process and removes stale rows under the pane lock. See [Antigravity
+integration](agy-integration.md).

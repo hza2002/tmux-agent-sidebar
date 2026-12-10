@@ -258,6 +258,7 @@ impl ColorTheme {
             AgentType::Codex => self.agent_codex,
             AgentType::Kimi => self.agent_kimi,
             AgentType::OpenCode => self.agent_opencode,
+            AgentType::Agy => self.accent,
             AgentType::Dsh => self.agent_deepseek,
             AgentType::Unknown => self.status_unknown,
         }

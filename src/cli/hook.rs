@@ -3,6 +3,8 @@ use crate::event::{AgentEvent, resolve_adapter};
 use super::{read_stdin_json, tmux_pane};
 
 mod activity;
+#[cfg(target_os = "macos")]
+mod agy;
 #[cfg(test)]
 mod background_tests;
 mod context;
@@ -27,6 +29,10 @@ pub(crate) fn cmd_hook(args: &[String]) -> i32 {
         return 0;
     }
 
+    #[cfg(target_os = "macos")]
+    if agent_name == "agy" {
+        return agy::dispatch(&args[1..]);
+    }
     if agent_name == "dsh" {
         return dsh::dispatch(event_name);
     }
@@ -398,4 +404,28 @@ fn claude_parent_event_allowed(pane: &str, event: &AgentEvent) -> bool {
         let bound = crate::tmux::get_pane_option_value(pane, crate::tmux::PANE_SESSION_ID);
         bound.is_empty() || bound == id
     })
+}
+
+#[cfg(any(not(test), target_os = "macos"))]
+fn pane_option_batch(pane: &str, changes: Vec<(&str, Option<String>)>) -> Vec<String> {
+    let mut args = Vec::<String>::new();
+    for (key, value) in changes {
+        if !args.is_empty() {
+            args.push(";".into());
+        }
+        args.extend(["set-option".into(), "-p".into(), "-t".into(), pane.into()]);
+        if value.is_none() {
+            args.push("-u".into());
+        }
+        args.push(key.into());
+        if let Some(value) = value {
+            // tmux parses a trailing semicolon even in a distinct argv.
+            args.push(if let Some(prefix) = value.strip_suffix(';') {
+                format!("{prefix}\\;")
+            } else {
+                value
+            });
+        }
+    }
+    args
 }

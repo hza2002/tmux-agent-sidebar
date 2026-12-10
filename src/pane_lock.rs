@@ -75,6 +75,27 @@ impl PaneHookLock {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl PaneHookLock {
+    pub(crate) fn publish(&self, args: &[String]) -> bool {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let fd = self.0.as_raw_fd();
+        let mut cmd = std::process::Command::new("tmux");
+        cmd.args(args);
+        // Change only the child's descriptor table. If the callback is killed,
+        // the synchronous client retains the lock until it finishes the batch.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.status().is_ok_and(|s| s.success())
+    }
+}
+
 impl Drop for PaneHookLock {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;

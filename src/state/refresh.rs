@@ -280,7 +280,9 @@ impl AppState {
                 // Plugin-owned titles arrive with the pane snapshot.
                 if matches!(
                     pane.agent,
-                    crate::tmux::AgentType::OpenCode | crate::tmux::AgentType::Dsh
+                    crate::tmux::AgentType::OpenCode
+                        | crate::tmux::AgentType::Dsh
+                        | crate::tmux::AgentType::Agy
                 ) {
                     continue;
                 }

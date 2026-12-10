@@ -250,25 +250,7 @@ fn write(pane: &str, changes: Changes) -> bool {
     }
     #[cfg(not(test))]
     {
-        let mut args = Vec::<String>::new();
-        for (key, value) in changes {
-            if !args.is_empty() {
-                args.push(";".into());
-            }
-            args.extend(["set-option".into(), "-p".into(), "-t".into(), pane.into()]);
-            if value.is_none() {
-                args.push("-u".into());
-            }
-            args.push(key.into());
-            if let Some(value) = value {
-                // tmux parses a trailing semicolon even in a distinct argv.
-                args.push(if let Some(prefix) = value.strip_suffix(';') {
-                    format!("{prefix}\\;")
-                } else {
-                    value
-                });
-            }
-        }
+        let args = super::pane_option_batch(pane, changes);
         tmux::run_tmux(&args.iter().map(String::as_str).collect::<Vec<_>>()).is_some()
     }
 }

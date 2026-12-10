@@ -60,6 +60,10 @@ mkdir -p "$test_tmux_dir/activity" "$test_tmux_dir/tmp" "$test_tmux_dir/data" "$
   # time so unrelated fixtures do not consume the routing deadline.
   cargo test --test sidebar_lifecycle_tests --test codex_daemon_routing_tests \
     --test dsh_tmux_tests -- --ignored --test-threads=1
+  if [[ "$(uname -s)" == Darwin ]]; then
+    echo "==> Antigravity callback cancellation (private tmux)"
+    python3 tests/agy_tmux_smoke.py target/debug/tmux-agent-sidebar
+  fi
 )
 
 if [[ "$mode" == "full" ]]; then
