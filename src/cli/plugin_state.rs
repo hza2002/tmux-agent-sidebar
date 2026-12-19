@@ -676,3 +676,41 @@ mod tests {
         assert!(!claude_settings_has_residual_hooks_at(&path));
     }
 }
+
+#[cfg(test)]
+mod property_plugin_drift {
+    use super::*;
+
+    #[test]
+    fn stale_notice_depends_on_cached_hooks_even_when_versions_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = root.join("registry.json");
+        fs::create_dir(root.join("hooks")).unwrap();
+        let mut state = crate::state::AppState::new(String::new());
+        state.notices.hook_check_agents = vec!["claude".into()];
+        for version in [crate::VERSION, "0.0.1"] {
+            let record = serde_json::json!({"plugins": {"tmux-agent-sidebar@fixture":
+                [{"installPath": root, "version": version}]}});
+            fs::write(&registry, record.to_string()).unwrap();
+            for mask in 0..4 {
+                for (i, &(path, contents)) in EMBEDDED_PLUGIN_FILES.iter().enumerate() {
+                    let cached = if mask & (1 << i) == 0 {
+                        contents
+                    } else {
+                        "older"
+                    };
+                    fs::write(root.join(path), cached).unwrap();
+                }
+                state.notices.claude_plugin_status =
+                    installed_plugin_status_from(&registry, EMBEDDED_PLUGIN_FILES);
+                state.refresh_notices();
+                assert_eq!(
+                    state.notices.claude_plugin_notice.is_some(),
+                    mask != 0,
+                    "version={version} mask={mask}"
+                );
+            }
+        }
+    }
+}

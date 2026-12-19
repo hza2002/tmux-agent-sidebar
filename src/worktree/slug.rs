@@ -82,4 +82,15 @@ mod tests {
     fn worktree_path_for_rejects_parent_relative_worktree_dir() {
         assert!(worktree_path_for(Path::new("/repo"), "foo", Some("../wt")).is_none());
     }
+
+    #[test]
+    fn property_default_worktree_is_inside_its_repository() {
+        for repo in ["project", "a/b/repo.git", "one space/開発"] {
+            let root = Path::new("/sandbox").join(repo);
+            for slug in ["fix", "issue-2", "a-b-99"] {
+                let path = worktree_path_for(&root, slug, None).unwrap();
+                assert_eq!(path, root.join(".worktrees").join(slug));
+            }
+        }
+    }
 }

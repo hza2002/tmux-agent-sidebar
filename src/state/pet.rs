@@ -402,4 +402,27 @@ mod tests {
         }
         assert_eq!(state.pet_bob_timer, 0);
     }
+
+    #[test]
+    fn property_pet_counts_active_panes_across_repositories() {
+        use PaneStatus::{Background, Error, Idle, Running, Unknown, Waiting};
+        let statuses = [Running, Background, Waiting, Idle, Error, Unknown];
+        let group = |id: &str, status: &PaneStatus| {
+            let mut pane = test_pane(id);
+            pane.status = status.clone();
+            RepoGroup {
+                name: id.into(),
+                has_focus: false,
+                panes: vec![(pane, PaneGitInfo::default())],
+            }
+        };
+        let mut state = AppState::new("%sidebar".into());
+        for a in &statuses {
+            for b in &statuses {
+                state.repo_groups = vec![group("%1", a), group("%2", b)];
+                let expected = [a, b].iter().filter(|s| s.is_active()).count();
+                assert_eq!(state.running_count(), expected, "{a:?}, {b:?}");
+            }
+        }
+    }
 }

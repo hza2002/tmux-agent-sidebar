@@ -3395,4 +3395,24 @@ mod tests {
             18_200_000
         );
     }
+
+    #[test]
+    fn property_duplicate_warning_never_displaces_a_cache_column() {
+        let mut state = metering_state();
+        let caches = |state: &AppState, width| {
+            lines_for_width(state, QuotaLevel::Full, width)
+                .into_iter()
+                .filter_map(|row| {
+                    usage_fields(&row).map(|fields| row.spans[fields.cache].text.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        for width in 35..=50 {
+            state.usage.codex_all.as_mut().unwrap().incomplete = false;
+            let complete = caches(&state, width);
+            assert_eq!(complete.len(), 3, "width={width}");
+            state.usage.codex_all.as_mut().unwrap().incomplete = true;
+            assert_eq!(caches(&state, width), complete, "width={width}");
+        }
+    }
 }

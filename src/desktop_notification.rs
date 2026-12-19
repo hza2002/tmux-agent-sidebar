@@ -765,3 +765,68 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod property_notification_branch {
+    use super::*;
+
+    #[test]
+    fn nonempty_branches_distinguish_worktrees_of_the_same_repo() {
+        for repo in ["repo", "my project", "工作"] {
+            for agent in ["claude", "codex", "opencode"] {
+                let title = |branch: &str| format_title(Some(repo), Some(branch), agent);
+                let base = title("");
+                assert_eq!(title(" \t "), base);
+                for branch in ["main", "feature/topic", "修正"] {
+                    assert_eq!(
+                        title(&format!(" {branch} ")),
+                        format!("{repo} ({branch}) / {agent}")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_inert_notifications {
+    use super::*;
+
+    #[test]
+    fn unit_tests_never_dispatch_to_a_desktop_backend() {
+        // Re-enter with only recording shims on PATH. A regression must never
+        // actually display a notification, even when run outside verify.sh.
+        if std::env::var_os("SIDEBAR_TEST_NOTIFICATION_CHILD").is_some() {
+            assert_eq!(std::env::var("PATH").unwrap(), ".");
+            for event in DesktopNotificationEvent::ALL {
+                for agent in ["claude", "codex"] {
+                    send_desktop_notification(event, agent, "title", "subtitle", "body").unwrap();
+                }
+            }
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        std::fs::write(&calls, "").unwrap();
+        for backend in ["osascript", "notify-send"] {
+            let script = dir.path().join(backend);
+            std::fs::write(&script, "#!/bin/sh\necho sent >> calls\n").unwrap();
+            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", ".")
+            .env("SIDEBAR_TEST_NOTIFICATION_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "");
+    }
+}

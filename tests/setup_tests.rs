@@ -31,3 +31,31 @@ fn setup_reports_the_selected_codex_home() {
         assert!(guidance.contains(&hooks));
     }
 }
+
+#[cfg(test)]
+mod property_codex_home {
+    use std::process::Command;
+
+    #[test]
+    fn setup_resolves_codex_paths_literally_and_independently_of_home() {
+        let dir = tempfile::tempdir().unwrap();
+        for segment in ["default", "work space", "用戶", "$HOME", "dev's"] {
+            let home = dir.path().join(segment);
+            for suffix in ["", "/"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_tmux-agent-sidebar"))
+                    .arg("setup")
+                    .env_clear()
+                    .env("HOME", dir.path())
+                    .env("CODEX_HOME", format!("{}{suffix}", home.display()))
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(
+                    metadata["agents"]["codex"]["config_path"],
+                    home.join("hooks.json").to_str().unwrap()
+                );
+            }
+        }
+    }
+}

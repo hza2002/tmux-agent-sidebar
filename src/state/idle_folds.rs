@@ -396,4 +396,37 @@ mod tests {
             assert!(!is_foldable_idle(&resumed));
         }
     }
+
+    #[test]
+    fn property_fold_headers_replace_exactly_the_hidden_keyboard_targets() {
+        for mask in 0u8..16 {
+            let panes = (0..4)
+                .map(|i| {
+                    let status = if mask & (1 << i) != 0 {
+                        PaneStatus::Idle
+                    } else {
+                        PaneStatus::Running
+                    };
+                    pane(&format!("%{i}"), status)
+                })
+                .collect();
+            let mut state = state(panes);
+            for collapsed in [false, true, false] {
+                state.global.idle_collapsed = collapsed;
+                state.rebuild_row_targets();
+                let hidden = if collapsed {
+                    mask.count_ones() as usize
+                } else {
+                    0
+                };
+                let targets = &state.layout.pane_row_targets;
+                assert_eq!(
+                    targets.len(),
+                    4 - hidden + usize::from(hidden > 0),
+                    "mask={mask:04b}, collapsed={collapsed}"
+                );
+                assert_eq!(ids(&state).len(), 4 - hidden);
+            }
+        }
+    }
 }

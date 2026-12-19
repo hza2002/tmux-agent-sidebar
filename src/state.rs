@@ -2010,4 +2010,18 @@ mod tests {
         assert_eq!(running, 1);
         assert_eq!(idle, 0);
     }
+
+    #[test]
+    fn property_replayed_cursor_cannot_undo_local_navigation() {
+        for saved in [0, 1, 41, 999] {
+            let mut state = AppState::new("%sidebar".into());
+            let options = [("@sidebar_cursor".to_string(), saved.to_string())].into();
+            state.global.apply_all(&options);
+            for local in [0, 1, 2, 42] {
+                state.global.selected_pane_row = local;
+                state.global.apply_all(&options);
+                assert_eq!(state.global.selected_pane_row, local, "saved={saved}");
+            }
+        }
+    }
 }

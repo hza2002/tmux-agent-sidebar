@@ -759,3 +759,25 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod property_notice_focus {
+    use super::*;
+
+    #[test]
+    fn duplicate_hooks_stay_visible_after_the_last_pane_closes() {
+        let mut state = AppState::new(String::new());
+        state.notices.hook_check_agents = vec!["claude".into()];
+        state.notices.claude_plugin_status.installed = true;
+        state.notices.claude_settings_has_residual_hooks = true;
+        for focus in [None, Some("%1"), Some("%99"), None] {
+            state.focus_state.focused_pane_id = focus.map(String::from);
+            state.refresh_notices();
+            assert_eq!(
+                state.notices.claude_plugin_notice,
+                Some(ClaudePluginNotice::DuplicateHooks),
+                "focus={focus:?}"
+            );
+        }
+    }
+}

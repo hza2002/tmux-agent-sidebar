@@ -2391,3 +2391,198 @@ mod tests {
         drop(handle);
     }
 }
+
+#[cfg(test)]
+mod property_quota_rows {
+    use super::*;
+
+    #[test]
+    fn each_subscription_keeps_one_row_after_failure_until_unavailable() {
+        // All four-step interleavings of two providers and three outcomes.
+        for sequence in 0..6usize.pow(4) {
+            let mut state = QuotaState {
+                received_first_result: true,
+                ..QuotaState::default()
+            };
+            let mut visible = [false; 2];
+            let mut steps = sequence;
+            for step in 0..4 {
+                let provider = steps % 2;
+                let outcome = match (steps / 2) % 3 {
+                    0 => Ok(QuotaFetch::Unavailable),
+                    1 => Err("offline".into()),
+                    _ => Ok(QuotaFetch::Available(vec![QuotaWindow {
+                        label: "wk".into(),
+                        remaining_percent: 50,
+                        resets_at: None,
+                    }])),
+                };
+                visible[provider] = !matches!(outcome, Ok(QuotaFetch::Unavailable));
+                state.apply([Subscription::Codex, Subscription::Kimi][provider], outcome);
+                assert_eq!(
+                    state.expected_count(),
+                    visible.into_iter().filter(|v| *v).count(),
+                    "sequence={sequence} step={step}"
+                );
+                steps /= 6;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_retry_after {
+    use super::*;
+
+    #[test]
+    fn provider_deadline_outlives_local_retry_cap() {
+        let start = Instant::now();
+        for seconds in [1, 60, 1_799, 1_800, 1_801, 3_600, 86_400] {
+            let hint = Duration::from_secs(seconds);
+            let failed = Err(FetchError::throttled("429", Some(hint)));
+            for seed in 0..16 {
+                let mut cadence =
+                    SubscriptionCadence::new(KIMI_ACTIVE_INTERVAL, Jitter::seeded(seed));
+                for active in [true, false] {
+                    cadence.settle(&failed, start, 0, active);
+                    let wait = cadence.wait(start);
+                    assert!(
+                        (hint..=hint.max(MAX_REFRESH_INTERVAL)).contains(&wait),
+                        "retry assertion failed for {hint:?} seed={seed} active={active} wait={wait:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_quota_cycle {
+    use super::*;
+
+    #[test]
+    fn failed_refreshes_preserve_any_valid_weekly_boundary() {
+        let mut state = AppState::new("%0".into());
+        state.now = 1_793_000_000;
+        let deliver = |state: &mut AppState, outcome| {
+            state.apply_quota_result(QuotaFetchResult {
+                codex_started_at: 1000,
+                codex_account: Some("fixture".into()),
+                codex: Some(outcome),
+                kimi: None,
+                forced: false,
+            });
+        };
+        for remaining in [1, 60, 3_600, 86_400, 604_799, 604_800] {
+            let end = state.now + remaining;
+            deliver(
+                &mut state,
+                Ok(QuotaFetch::Available(vec![QuotaWindow {
+                    label: "wk".into(),
+                    remaining_percent: 50,
+                    resets_at: Some(end),
+                }])),
+            );
+            for failures in 0..=4 {
+                if failures > 0 {
+                    deliver(&mut state, Err("offline".into()));
+                }
+                assert_eq!(
+                    state.usage.cycle.lock().unwrap().end,
+                    end,
+                    "remaining={remaining} failures={failures}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_quota_reset {
+    use super::*;
+
+    #[test]
+    fn earlier_reset_bounds_idle_polling_in_either_window_order() {
+        let start = Instant::now();
+        let epoch = 1_700_000_000u64;
+        let window = |label: &str, after: u64| QuotaWindow {
+            label: label.into(),
+            remaining_percent: 50,
+            resets_at: Some(epoch + after),
+        };
+        for seconds in 1..=270 {
+            for (five_hour, weekly) in [(seconds, 600), (600, seconds)] {
+                let result: FetchOutcome = Ok(QuotaFetch::Available(vec![
+                    window("5h", five_hour),
+                    window("wk", weekly),
+                ]));
+                let mut cadence =
+                    SubscriptionCadence::new(KIMI_ACTIVE_INTERVAL, Jitter::seeded(seconds));
+                cadence.settle(&result, start, epoch, false);
+                // Allow the 60s reset floor and up to 20s provider jitter.
+                let earliest = Duration::from_secs(seconds.max(60));
+                let wait = cadence.wait(start);
+                assert!(
+                    (earliest..=earliest + Duration::from_secs(20)).contains(&wait),
+                    "reset assertion failed for 5h={five_hour} wk={weekly} wait={wait:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_quota_units {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn both_providers_report_the_same_reset_in_unix_seconds() {
+        for hour in 0..24 {
+            for minute in [0, 1, 59] {
+                let stamp = format!("2024-01-01T{hour:02}:{minute:02}:00Z");
+                let epoch = 1_704_067_200u64 + hour * 3600 + minute * 60;
+                let cx = codex::parse_rate_limits(&json!({
+                    "rateLimits":{"secondary":{"usedPercent":25, "resetsAt":epoch}}
+                }))
+                .unwrap();
+                let km = kimi::parse_usage(&json!({
+                    "usage":{"limit":100, "used":25, "resetTime":stamp}
+                }))
+                .unwrap();
+                assert_eq!(
+                    (cx[0].resets_at, km[0].resets_at),
+                    (Some(epoch), Some(epoch)),
+                    "{stamp}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_network_retry {
+    use super::*;
+
+    #[test]
+    fn first_network_retry_is_prompt_regardless_of_prior_failures() {
+        let start = Instant::now();
+        let offline = Err(FetchError::with_kind("offline", FetchKind::Network));
+        for seed in 0..16 {
+            for failures in 0..=8 {
+                let mut cadence =
+                    SubscriptionCadence::new(KIMI_ACTIVE_INTERVAL, Jitter::seeded(seed));
+                for _ in 0..failures {
+                    cadence.settle(&Err("other".into()), start, 0, false);
+                }
+                cadence.settle(&Ok(QuotaFetch::Unavailable), start, 0, false);
+                cadence.settle(&offline, start, 0, true);
+                let wait = cadence.wait(start);
+                assert!(
+                    (Duration::from_secs(30)..=Duration::from_secs(90)).contains(&wait),
+                    "retry assertion failed for seed={seed} failures={failures} wait={wait:?}"
+                );
+            }
+        }
+    }
+}

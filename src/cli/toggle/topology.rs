@@ -525,3 +525,100 @@ mod tests {
         assert!(!tmux.called(&["kill-pane", "-t", "%4"]));
     }
 }
+
+#[cfg(test)]
+mod property_empty_pid {
+    use super::*;
+
+    #[test]
+    fn absent_pid_is_equivalent_to_zero() {
+        for role in ["sidebar-slot", "sidebar", ""] {
+            for tty in ["", "/dev/ttys001"] {
+                for dead in [0, 1] {
+                    let parse = |pid: &str| {
+                        parse_record(&format!("%1|@2|{role}|{pid}|{dead}|{tty}||"))
+                            .map(|p| (p.pid, p.is_empty_slot(), p.is_sidebar()))
+                    };
+                    assert_eq!(parse(""), parse("0"), "{role:?} {tty:?} dead={dead}");
+                    assert!(parse("bad").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_slot_ownership {
+    use super::*;
+
+    #[test]
+    fn only_owned_processless_slots_survive_either_dead_flag() {
+        for role in ["sidebar-slot", "sidebar", ""] {
+            for pid in [0, 1, u32::MAX] {
+                for tty in ["", "/dev/ttys001"] {
+                    let owned = role == "sidebar-slot" && pid == 0 && tty.is_empty();
+                    for dead in [0, 1] {
+                        let line = format!("%1|@2|{role}|{pid}|{dead}|{tty}||");
+                        assert_eq!(
+                            parse_record(&line).unwrap().is_empty_slot(),
+                            owned,
+                            "{line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_slot_reuse {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Layout {
+        width: u32,
+        top: u32,
+        mutation: Cell<Option<String>>,
+    }
+
+    impl TmuxClient for Layout {
+        fn run(&self, args: &[&str]) -> Option<String> {
+            match args {
+                ["list-panes", ..] => {
+                    Some("%1|@1||101|0|/dev/ttys001||\n%2|@1|sidebar-slot|0|0|||".into())
+                }
+                ["display-message", .., "#{pane_width}"] => Some(self.width.to_string()),
+                ["display-message", .., fmt] if fmt.starts_with("#{pane_left}") => Some(format!(
+                    "0|{}|{}|{}|120|40",
+                    self.top,
+                    self.width,
+                    40 - self.top
+                )),
+                ["display-message", ..] => Some(String::new()),
+                _ => {
+                    self.mutation.set(Some(args.join(" ")));
+                    None
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjusted_geometry_never_causes_a_slot_mutation() {
+        for width in 10..=60 {
+            for top in [0, 5, 20] {
+                let layout = Layout {
+                    width,
+                    top,
+                    mutation: Cell::new(None),
+                };
+                let target = ensure_slot(&layout, "@1", "%1");
+                assert_eq!(layout.mutation.take(), None, "width={width} top={top}");
+                let target = target.unwrap();
+                assert_eq!(target.slot.pane_id, "%2");
+                assert_eq!(target.return_pane, "%1");
+            }
+        }
+    }
+}

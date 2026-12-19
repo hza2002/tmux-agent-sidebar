@@ -779,4 +779,20 @@ mod tests {
             RowTarget::Repo { .. }
         ));
     }
+
+    #[test]
+    fn property_backtab_inverts_tab_without_changing_the_bottom_tab() {
+        for filter in crate::state::StatusFilter::VARIANTS {
+            for tab in [BottomTab::Activity, BottomTab::GitStatus] {
+                let mut state = AppState::new("%sidebar".into());
+                state.global.status_filter = filter;
+                state.bottom_tab = tab;
+                for code in [KeyCode::Tab, KeyCode::BackTab] {
+                    handle_key_event(key(code), &mut state);
+                }
+                assert_eq!(state.global.status_filter, filter, "tab={tab:?}");
+                assert_eq!(state.bottom_tab, tab, "filter={filter:?}");
+            }
+        }
+    }
 }

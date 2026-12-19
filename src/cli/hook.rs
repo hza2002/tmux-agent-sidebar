@@ -429,3 +429,65 @@ fn pane_option_batch(pane: &str, changes: Vec<(&str, Option<String>)>) -> Vec<St
     }
     args
 }
+
+#[cfg(test)]
+mod property_claude_stale_children {
+    use super::*;
+    use crate::tmux;
+    use serde_json::json;
+
+    #[test]
+    fn an_empty_parent_registry_clears_every_stale_child() {
+        let pane = "%PROPERTY_STALE";
+        let adapter = resolve_adapter("claude").unwrap();
+        for count in 1..=4 {
+            let _guard = tmux::test_mock::install();
+            tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "parent");
+            let stale = (0..count)
+                .map(|i| format!("Explore:child-{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, &stale);
+            let payload = json!({"session_id": "parent", "background_tasks": []});
+            handle_event(pane, "claude", adapter.parse("stop", &payload).unwrap());
+            assert_eq!(
+                tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS),
+                "",
+                "stale={stale}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_claude_live_children {
+    use super::*;
+    use crate::tmux;
+    use serde_json::json;
+
+    #[test]
+    fn parent_stop_preserves_exactly_the_running_children() {
+        let pane = "%PROPERTY_LIVE";
+        let adapter = resolve_adapter("claude").unwrap();
+        for active in 1..8 {
+            let _guard = tmux::test_mock::install();
+            tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "parent");
+            let tasks: Vec<_> = (0..3)
+                .map(|i| {
+                    json!({
+                        "id": format!("child-{i}"), "type": "subagent", "agent_type": "Explore",
+                        "status": if active & (1 << i) != 0 { "running" } else { "completed" }
+                    })
+                })
+                .collect();
+            let payload = json!({"session_id": "parent", "background_tasks": tasks});
+            handle_event(pane, "claude", adapter.parse("stop", &payload).unwrap());
+            let actual = tmux::get_pane_option_value(pane, tmux::PANE_SUBAGENTS);
+            let expected: Vec<_> = (0..3)
+                .filter(|i| active & (1 << i) != 0)
+                .map(|i| format!("Explore:child-{i}"))
+                .collect();
+            assert_eq!(actual, expected.join(","), "active={active:03b}");
+        }
+    }
+}
