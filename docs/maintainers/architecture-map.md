@@ -82,6 +82,9 @@ Update `docs/state-management.md` when scope or cadence changes.
 ### `src/tmux/query.rs`
 
 Owns the single bulk tmux query and conversion into typed pane/session data.
+The [staged refresh](../decisions/2026-12-19-refresh-snapshot.md) shares one
+decoded inventory among title observation, binding validation and grouping
+into sessions. The legacy rollout path shares the same validation rules.
 
 Invariants:
 

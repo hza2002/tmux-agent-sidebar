@@ -8,6 +8,23 @@ use crate::tmux::{self, PaneStatus, SessionInfo};
 
 use super::AppState;
 
+/// Cumulative rollout stages, selected once at sidebar startup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    #[default]
+    Legacy,
+    Snapshot,
+}
+
+impl RefreshMode {
+    pub(crate) fn from_option(value: Option<&str>) -> Self {
+        match value {
+            Some("snapshot") => Self::Snapshot,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskProgressDecision {
     Clear,
@@ -244,12 +261,12 @@ impl AppState {
     pub fn refresh(&mut self) -> bool {
         self.refresh_now();
         let (focused, window_active, _, _) = tmux::get_sidebar_pane_info(&self.tmux_pane);
-        if let Some((mut sessions, mut process_snapshot, unavailable_title)) =
-            tmux::query_sessions_with_process_snapshot()
-        {
+        if let Some(inventory) = tmux::query_inventory(self.refresh_mode != RefreshMode::Legacy) {
+            let mut sessions = inventory.sessions;
+            let mut process_snapshot = inventory.processes;
             self.update_codex_title_notice(
-                unavailable_title.daemon_client,
-                unavailable_title.unavailable,
+                inventory.titles.daemon_client,
+                inventory.titles.unavailable,
             );
             self.sweep_dead_bg_shells_if_due(&mut sessions, &mut process_snapshot);
             if let Some(process_snapshot) =
@@ -594,6 +611,17 @@ mod tests {
     use crate::tmux::{
         AgentType, PaneInfo, PaneStatus, PermissionMode, SessionInfo, WindowInfo, WorktreeMetadata,
     };
+
+    #[test]
+    fn refresh_requires_an_explicit_mode() {
+        for value in [None, Some("legacy"), Some(""), Some("snapshots")] {
+            assert_eq!(RefreshMode::from_option(value), RefreshMode::Legacy);
+        }
+        assert_eq!(
+            RefreshMode::from_option(Some("snapshot")),
+            RefreshMode::Snapshot
+        );
+    }
 
     fn test_pane(id: &str) -> PaneInfo {
         PaneInfo {

@@ -17,7 +17,7 @@ pub fn is_actionable_wait_reason(wait_reason: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PaneInfo {
     pub pane_id: String,
     pub pane_active: bool,
@@ -57,7 +57,7 @@ impl PaneInfo {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorktreeMetadata {
     pub name: String,
     pub branch: String,
@@ -124,7 +124,7 @@ pub enum AgentType {
     Unknown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WindowInfo {
     pub window_id: String,
     pub window_name: String,
@@ -133,7 +133,7 @@ pub struct WindowInfo {
     pub panes: Vec<PaneInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
     pub session_name: String,
     pub windows: Vec<WindowInfo>,
