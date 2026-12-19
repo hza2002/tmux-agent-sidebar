@@ -3,7 +3,7 @@ mod test_helpers;
 
 use test_helpers::*;
 use tmux_agent_sidebar::state::Focus;
-use tmux_agent_sidebar::tmux::{AgentType, PaneStatus, SessionInfo, WindowInfo};
+use tmux_agent_sidebar::tmux::{AgentType, PaneStatus};
 use tmux_agent_sidebar::ui::colors::ColorTheme;
 use tmux_agent_sidebar::ui::icons::StatusIcons;
 
@@ -19,16 +19,7 @@ fn test_agents_auto_scroll_keeps_selected_visible() {
         panes.push(pane);
     }
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: panes.clone(),
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", panes)];
     state.focus_state.sidebar_focused = true;
     state.focus_state.focus = Focus::Panes;
@@ -51,18 +42,7 @@ fn test_agents_auto_scroll_keeps_selected_visible() {
 #[test]
 fn test_panes_scroll_offset_tracks_total_and_visible() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let _ = render_to_string(&mut state, 28, 26);
     // After rendering, panes_scroll.total_lines and panes_scroll.visible_height should be set
@@ -103,18 +83,7 @@ fn snapshot_unknown_agent_styled() {
 #[test]
 fn test_running_icon() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
        1   1   0   0    — ▾
@@ -129,18 +98,7 @@ fn test_running_icon() {
 #[test]
 fn test_waiting_icon() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Waiting);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
@@ -156,18 +114,7 @@ fn test_waiting_icon() {
 #[test]
 fn test_error_icon() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Error);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
@@ -199,16 +146,7 @@ fn test_agents_auto_scroll_shows_last_selected_pane() {
         panes.push(pane);
     }
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: panes.clone(),
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", panes)];
     state.focus_state.sidebar_focused = true;
     state.focus_state.focus = Focus::Panes;
@@ -237,16 +175,7 @@ fn test_agents_auto_scroll_up_shows_group_header() {
         panes.push(pane);
     }
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: panes.clone(),
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", panes)];
     state.focus_state.sidebar_focused = true;
     state.focus_state.focus = Focus::Panes;
@@ -282,21 +211,10 @@ fn repo_popup_renders_repo_names_when_open() {
     frontend_pane.status_changed_at = Some(20);
     let mut backend_pane = pane.clone();
     backend_pane.status_changed_at = Some(10);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "frontend".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![
+    let mut state = make_state_with_groups(vec![
         make_repo_group("frontend", vec![frontend_pane]),
         make_repo_group("backend", vec![backend_pane]),
-    ];
-    state.rebuild_row_targets();
+    ]);
     state.popup = tmux_agent_sidebar::state::PopupState::Repo {
         selected: 0,
         query: String::new(),
@@ -328,13 +246,11 @@ fn repo_popup_renders_repo_names_when_open() {
 #[test]
 fn repo_popup_filters_repo_names_from_query() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![]);
-    state.repo_groups = vec![
+    let mut state = make_state_with_groups(vec![
         make_repo_group("sidebar-api", vec![pane.clone()]),
         make_repo_group("tmux-agent-sidebar", vec![pane.clone()]),
         make_repo_group("website", vec![pane]),
-    ];
-    state.rebuild_row_targets();
+    ]);
     state.popup = tmux_agent_sidebar::state::PopupState::Repo {
         selected: 0,
         query: "sidebar".into(),
@@ -358,9 +274,7 @@ fn repo_popup_filters_repo_names_from_query() {
 #[test]
 fn repo_popup_renders_no_matches_for_empty_result() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![]);
-    state.repo_groups = vec![make_repo_group("frontend", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("frontend", vec![pane])]);
     state.popup = tmux_agent_sidebar::state::PopupState::Repo {
         selected: 0,
         query: "missing".into(),
@@ -386,21 +300,10 @@ fn repo_popup_highlights_selected_entry_with_background() {
     frontend_pane.status_changed_at = Some(20);
     let mut backend_pane = pane.clone();
     backend_pane.status_changed_at = Some(10);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "frontend".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![
+    let mut state = make_state_with_groups(vec![
         make_repo_group("frontend", vec![frontend_pane]),
         make_repo_group("backend", vec![backend_pane]),
-    ];
-    state.rebuild_row_targets();
+    ]);
     state.focus_state.sidebar_focused = false; // surface raw colors instead of REVERSED
     state.popup = tmux_agent_sidebar::state::PopupState::Repo {
         selected: 2, // "backend" (0=All, 1=frontend, 2=backend)

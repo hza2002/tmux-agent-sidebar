@@ -397,27 +397,8 @@ mod tests {
 
     fn test_pane(id: &str, path: &str) -> PaneInfo {
         PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
-            status: crate::tmux::PaneStatus::Running,
-            attention: false,
-            agent: crate::tmux::AgentType::Claude,
             path: path.into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: crate::tmux::PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: crate::tmux::WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane(id)
         }
     }
 

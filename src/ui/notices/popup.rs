@@ -1,14 +1,14 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
 
 use super::button::missing_hooks_has_copy_button;
 use crate::state::{AppState, ClaudePluginNotice, NoticesCopyTarget, debug_forced_display};
-use crate::tmux::CLAUDE_AGENT;
+use crate::tmux::{CLAUDE_AGENT, CODEX_AGENT};
 use crate::ui::text::{display_width, truncate_to_width};
 
 const COPY_LABEL: &str = "[copy]";
@@ -20,48 +20,15 @@ const PROMPT_LABEL: &str = "[prompt]";
 const COPIED_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn notices_popup_version_text(notice: Option<&crate::version::UpdateNotice>) -> Option<String> {
-    if debug_forced_display() {
-        Some(match notice {
-            Some(notice) => format!("v{} -> v{}", notice.local_version, notice.latest_version),
-            None => format!("v{} -> v{}", crate::VERSION, crate::VERSION),
-        })
-    } else {
-        notice.map(|notice| format!("v{} -> v{}", notice.local_version, notice.latest_version))
-    }
-}
-
-/// Description of how the `Plugin / claude` sub-item should render.
-/// `body` is the text that appears after `- ` on the sub-item line, and
-/// `show_prompt_button` toggles the right-aligned `[prompt]` clickable
-/// label (set for both `InstallRecommended` and `DuplicateHooks`, since
-/// both states are resolved by the same migration recipe).
-struct PluginSubItem {
-    body: String,
-    show_prompt_button: bool,
-}
-
-fn notices_popup_plugin_subitem(notice: Option<&ClaudePluginNotice>) -> Option<PluginSubItem> {
-    match (debug_forced_display(), notice) {
-        (_, Some(ClaudePluginNotice::InstallRecommended)) => Some(PluginSubItem {
-            body: "migrate".to_string(),
-            show_prompt_button: true,
-        }),
-        (_, Some(ClaudePluginNotice::DuplicateHooks)) => Some(PluginSubItem {
-            body: "cleanup".to_string(),
-            show_prompt_button: true,
-        }),
-        (_, Some(ClaudePluginNotice::Stale)) => Some(PluginSubItem {
-            body: "run /plugin update".to_string(),
-            show_prompt_button: false,
-        }),
-        // Debug forced-display fallback when no real notice is set: show
-        // the Stale hint so layout is exercised.
-        (true, None) => Some(PluginSubItem {
-            body: "run /plugin update".to_string(),
-            show_prompt_button: false,
-        }),
-        (false, None) => None,
-    }
+    let (local, latest) = match notice {
+        Some(notice) => (
+            notice.local_version.as_str(),
+            notice.latest_version.as_str(),
+        ),
+        None if debug_forced_display() => (crate::VERSION, crate::VERSION),
+        None => return None,
+    };
+    Some(format!("v{local} -> v{latest}"))
 }
 
 /// Maximum display width of any clickable label
@@ -77,97 +44,88 @@ const LABEL_MAX_WIDTH: usize = {
 
 pub(in crate::ui) fn render_notices_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let theme = &state.theme;
-    let groups = state.notices.missing_hook_groups.clone();
+    let groups = &state.notices.missing_hook_groups;
     let version_text = notices_popup_version_text(state.version_notice.as_ref());
-    let show_version = debug_forced_display() || version_text.is_some();
     let show_hooks = debug_forced_display() || !groups.is_empty();
-    let routing_notice = state.notices.codex_routing_notice.clone();
-    let plugin_subitem = notices_popup_plugin_subitem(state.notices.claude_plugin_notice.as_ref());
+    let routing_notice = state.notices.codex_routing_notice.as_deref();
+    // Both migration and cleanup use the same prompt. In debug mode,
+    // show the stale hint as a fallback when no real notice is set.
+    let plugin = match &state.notices.claude_plugin_notice {
+        Some(ClaudePluginNotice::InstallRecommended) => Some(("migrate", true)),
+        Some(ClaudePluginNotice::DuplicateHooks) => Some(("cleanup", true)),
+        Some(ClaudePluginNotice::Stale) => Some(("run /plugin update", false)),
+        None if debug_forced_display() => Some(("run /plugin update", false)),
+        None => None,
+    };
     let history = &state.usage.history;
     let history_lines = if state.quota_enabled && (history.notice.is_some() || history.importing) {
         let mut lines = vec![
             history
                 .notice
-                .clone()
-                .unwrap_or_else(|| "Importing available logs".into()),
+                .as_deref()
+                .unwrap_or("Importing available logs"),
         ];
-        lines.extend(history.details.iter().cloned());
+        lines.extend(history.details.iter().map(String::as_str));
         lines
     } else {
         Vec::new()
     };
-    let history_error = history.notice.is_some();
-    let copied_agent: Option<String> = state
+    let copied_agent = state
         .notices
         .copied_at
         .as_ref()
         .filter(|(_, at)| at.elapsed() < COPIED_FEEDBACK_DURATION)
-        .map(|(agent, _)| agent.clone());
-    const SECTION_INDENT: &str = "   ";
-    const ITEM_INDENT: &str = "     ";
-    const SUBITEM_INDENT: &str = "     ";
+        .map(|(agent, _)| agent.as_str());
 
-    let title = "Notices";
-    let mut widest_line = display_width(title) + 1;
+    const TITLE: &str = "Notices";
+    const HISTORY: &str = "   Usage history";
+    const VERSION: &str = "   New Version";
+    const PLUGIN: &str = "   Plugin";
+    const ROUTING: &str = "   Codex routing";
+    const HOOKS: &str = "   Missing hooks";
+    const EMPTY: &str = "No missing hooks";
+    const ITEM: &str = "     ";
+    const PLUGIN_ITEM: &str = "       ";
+    const HOOK_ITEM: &str = "     - ";
+
+    let mut widest_line = display_width(TITLE) + 1;
     let mut lines_len = 1usize;
+    let mut measure = |width| {
+        widest_line = widest_line.max(width);
+        lines_len += 1;
+    };
+    let button_width = |enabled| if enabled { 2 + LABEL_MAX_WIDTH } else { 0 };
     if !history_lines.is_empty() {
-        widest_line = widest_line.max(display_width("   Usage history"));
+        measure(display_width(HISTORY));
         for line in &history_lines {
-            widest_line = widest_line.max(display_width(ITEM_INDENT) + display_width(line));
+            measure(ITEM.len() + display_width(line));
         }
-        lines_len += 1 + history_lines.len();
     }
-    if let Some(ref text) = version_text {
-        widest_line = widest_line.max(display_width(&format!("{}New Version", SECTION_INDENT)));
-        widest_line = widest_line.max(display_width(&format!("{}{}", ITEM_INDENT, text)));
-        lines_len += 1;
+    if let Some(text) = &version_text {
+        measure(display_width(VERSION));
+        measure(ITEM.len() + display_width(text));
     }
-    if show_version {
-        lines_len += 1;
+    if let Some((body, prompt)) = plugin {
+        measure(display_width(PLUGIN));
+        measure(ITEM.len() + display_width(CLAUDE_AGENT));
+        measure(PLUGIN_ITEM.len() + display_width(body) + button_width(prompt));
     }
-    if let Some(ref sub) = plugin_subitem {
-        widest_line = widest_line.max(display_width(&format!("{}Plugin", SECTION_INDENT)));
-        widest_line = widest_line.max(display_width(&format!("{}claude", ITEM_INDENT)));
-        // Plugin sub-items drop the `- ` bullet prefix that Missing
-        // hooks uses, but still indent two extra columns under
-        // `claude` so the hierarchy reads at a glance.
-        let head = format!("{}  {}", ITEM_INDENT, sub.body);
-        let sub_width = if sub.show_prompt_button {
-            display_width(&head) + 2 + LABEL_MAX_WIDTH
-        } else {
-            display_width(&head)
-        };
-        widest_line = widest_line.max(sub_width);
-        // section header + agent line + body sub-item
-        lines_len += 3;
+    if let Some(notice) = routing_notice {
+        measure(display_width(ROUTING) + 1 + PROMPT_LABEL.len());
+        measure(ITEM.len() + display_width(notice));
     }
     if show_hooks {
-        widest_line = widest_line.max(display_width(&format!("{}Missing hooks", SECTION_INDENT)));
-        lines_len += 1;
+        measure(display_width(HOOKS));
         if groups.is_empty() {
-            widest_line =
-                widest_line.max(display_width(&format!("{}No missing hooks", ITEM_INDENT)));
-            lines_len += 1;
+            measure(ITEM.len() + display_width(EMPTY));
         }
-        for group in groups.iter() {
-            let group_width = if missing_hooks_has_copy_button(&group.agent) {
-                display_width(ITEM_INDENT) + display_width(&group.agent) + 2 + LABEL_MAX_WIDTH
-            } else {
-                display_width(ITEM_INDENT) + display_width(&group.agent)
-            };
-            widest_line = widest_line.max(group_width);
-            lines_len += 1;
+        for group in groups {
+            let button = missing_hooks_has_copy_button(&group.agent);
+            measure(ITEM.len() + display_width(&group.agent) + button_width(button));
             for hook in &group.hooks {
-                widest_line =
-                    widest_line.max(display_width(&format!("{}- {}", SUBITEM_INDENT, hook)));
-                lines_len += 1;
+                measure(HOOK_ITEM.len() + display_width(hook));
             }
         }
-    }
-    if let Some(ref notice) = routing_notice {
-        widest_line = widest_line.max(display_width(&format!("{ITEM_INDENT}{notice}")));
-        widest_line = widest_line.max(display_width("   Codex routing [prompt]"));
-        lines_len += 2;
     }
     // Width: padding(1 left + 1 right) + widest rendered line + borders(2).
     // Apply the 12-wide minimum BEFORE clamping to `area` so it cannot
@@ -214,242 +172,103 @@ pub(in crate::ui) fn render_notices_popup(frame: &mut Frame, state: &mut AppStat
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut copy_targets: Vec<NoticesCopyTarget> = Vec::new();
 
-    let push_padded = |lines: &mut Vec<Line<'static>>, text: String, style: Style| {
-        let padding = " ".repeat(inner_width.saturating_sub(display_width(&text)));
-        lines.push(Line::from(Span::styled(
-            format!("{}{}", text, padding),
-            style,
-        )));
-    };
-
-    let title_text = truncate_to_width(title, inner_width.saturating_sub(1));
-    push_padded(
-        &mut lines,
-        format!(" {}", title_text),
-        Style::default().fg(theme.text_active),
-    );
-
-    // Durable-history failures precede optional setup/update notices so the
-    // affected data remains visible even in a height-clipped popup.
-    if !history_lines.is_empty() {
-        push_padded(
-            &mut lines,
-            format!("{SECTION_INDENT}Usage history"),
-            Style::default().fg(theme.accent),
-        );
-        for (index, text) in history_lines.iter().enumerate() {
-            let text =
-                truncate_to_width(text, inner_width.saturating_sub(display_width(ITEM_INDENT)));
-            let color = if index == 0 && history_error {
-                theme.status_error
-            } else if index == 0 {
-                theme.status_waiting
+    let accent = Style::default().fg(theme.accent);
+    let agent_style = accent.add_modifier(Modifier::BOLD);
+    let waiting = Style::default().fg(theme.status_waiting);
+    let muted = Style::default().fg(theme.text_muted);
+    let mut push = |head: String, style: Style, button: Option<(&str, &'static str, Color)>| {
+        let width = display_width(&head);
+        if let Some((agent, label, copied_color)) = button
+            && inner_width >= width + 2 + LABEL_MAX_WIDTH
+        {
+            let (label, color) = if copied_agent == Some(agent) {
+                (COPIED_LABEL, copied_color)
             } else {
-                theme.text_muted
+                (label, theme.status_waiting)
             };
-            push_padded(
-                &mut lines,
-                format!("{ITEM_INDENT}{text}"),
-                Style::default().fg(color),
-            );
-        }
-    }
-
-    if let Some(text) = version_text {
-        push_padded(
-            &mut lines,
-            format!("{}New Version", SECTION_INDENT),
-            Style::default().fg(theme.accent),
-        );
-        push_padded(
-            &mut lines,
-            format!("{}{}", ITEM_INDENT, text),
-            Style::default().fg(theme.status_waiting),
-        );
-    }
-
-    if let Some(sub) = plugin_subitem {
-        push_padded(
-            &mut lines,
-            format!("{}Plugin", SECTION_INDENT),
-            Style::default().fg(theme.accent),
-        );
-        push_padded(
-            &mut lines,
-            format!("{}claude", ITEM_INDENT),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        );
-        let head = format!("{}  {}", ITEM_INDENT, sub.body);
-        if sub.show_prompt_button && inner_width >= display_width(&head) + 2 + LABEL_MAX_WIDTH {
-            // Space-between layout: body on the left, `[prompt]` slot
-            // pinned to the right edge of the popup so the click hit
-            // region stays in a constant column even if the body width
-            // changes (e.g. between `[prompt]` and `[copied]`).
-            let is_copied = copied_agent.as_deref() == Some(CLAUDE_AGENT);
-            let (label_text, label_color) = if is_copied {
-                (COPIED_LABEL, theme.status_running)
-            } else {
-                (PROMPT_LABEL, theme.status_waiting)
-            };
-            let head_width = display_width(&head);
-            let label_width = display_width(label_text);
-            let label_slot_start = inner_width - LABEL_MAX_WIDTH;
-            let gap_before_label = inner_width - head_width - label_width;
-            let line_index = lines.len();
-            // Only register the click hit region for rows that the
-            // paragraph will actually render. When the popup is
-            // height-clipped, a label belonging to a hidden row
-            // would otherwise intercept clicks that land OUTSIDE
-            // the visible popup.
-            if line_index < inner.height as usize {
-                copy_targets.push(NoticesCopyTarget {
-                    area: Rect::new(
-                        inner.x + label_slot_start as u16,
-                        inner.y + line_index as u16,
-                        LABEL_MAX_WIDTH as u16,
-                        1,
-                    ),
-                    agent: CLAUDE_AGENT.to_string(),
-                });
-            }
-            lines.push(Line::from(vec![
-                Span::styled(head, Style::default().fg(theme.status_waiting)),
-                Span::raw(" ".repeat(gap_before_label)),
-                Span::styled(label_text.to_string(), Style::default().fg(label_color)),
-            ]));
-        } else {
-            push_padded(&mut lines, head, Style::default().fg(theme.status_waiting));
-        }
-    }
-
-    if let Some(notice) = routing_notice {
-        let head = "   Codex routing";
-        let row = lines.len();
-        let label = if copied_agent.as_deref() == Some("codex") {
-            COPIED_LABEL
-        } else {
-            PROMPT_LABEL
-        };
-        if inner_width >= display_width(head) + 2 + LABEL_MAX_WIDTH {
-            let gap = inner_width - display_width(head) - display_width(label);
-            lines.push(Line::from(vec![
-                Span::styled(head, Style::default().fg(theme.accent)),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(label, Style::default().fg(theme.status_waiting)),
-            ]));
-            if row < inner.height as usize {
+            // Pin the full slot to the right so feedback never moves the hit
+            // target. Height-clipped rows must not intercept clicks.
+            if lines.len() < inner.height as usize {
                 copy_targets.push(NoticesCopyTarget {
                     area: Rect::new(
                         inner.x + (inner_width - LABEL_MAX_WIDTH) as u16,
-                        inner.y + row as u16,
+                        inner.y + lines.len() as u16,
                         LABEL_MAX_WIDTH as u16,
                         1,
                     ),
-                    agent: "codex".into(),
+                    agent: agent.to_owned(),
                 });
             }
+            let gap = inner_width - width - display_width(label);
+            lines.push(Line::from(vec![
+                Span::styled(head, style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(label, Style::default().fg(color)),
+            ]));
         } else {
-            push_padded(&mut lines, head.into(), Style::default().fg(theme.accent));
+            let padding = " ".repeat(inner_width.saturating_sub(width));
+            lines.push(Line::from(Span::styled(format!("{head}{padding}"), style)));
         }
-        let text = truncate_to_width(
-            &notice,
-            inner_width.saturating_sub(display_width(ITEM_INDENT)),
-        );
-        push_padded(
-            &mut lines,
-            format!("{ITEM_INDENT}{text}"),
-            Style::default().fg(theme.status_waiting),
-        );
+    };
+
+    let title = truncate_to_width(TITLE, inner_width.saturating_sub(1));
+    push(
+        format!(" {title}"),
+        Style::default().fg(theme.text_active),
+        None,
+    );
+
+    // Keep durable-history failures visible even in a height-clipped popup.
+    if !history_lines.is_empty() {
+        push(HISTORY.into(), accent, None);
+        for (index, text) in history_lines.into_iter().enumerate() {
+            let text = truncate_to_width(text, inner_width.saturating_sub(ITEM.len()));
+            let style = match index {
+                0 if history.notice.is_some() => Style::default().fg(theme.status_error),
+                0 => waiting,
+                _ => muted,
+            };
+            push(format!("{ITEM}{text}"), style, None);
+        }
     }
-
-    if show_hooks {
-        push_padded(
-            &mut lines,
-            format!("{}Missing hooks", SECTION_INDENT),
-            Style::default().fg(theme.accent),
+    if let Some(text) = version_text {
+        push(VERSION.into(), accent, None);
+        push(format!("{ITEM}{text}"), waiting, None);
+    }
+    if let Some((body, prompt)) = plugin {
+        push(PLUGIN.into(), accent, None);
+        push(format!("{ITEM}{CLAUDE_AGENT}"), agent_style, None);
+        let button = prompt.then_some((CLAUDE_AGENT, PROMPT_LABEL, theme.status_running));
+        push(format!("{PLUGIN_ITEM}{body}"), waiting, button);
+    }
+    if let Some(notice) = routing_notice {
+        // Routing retains its warning color even during copied feedback.
+        push(
+            ROUTING.into(),
+            accent,
+            Some((CODEX_AGENT, PROMPT_LABEL, theme.status_waiting)),
         );
-
-        for group in groups.iter() {
-            let agent_text = truncate_to_width(&group.agent, inner_width.saturating_sub(1));
-            let agent_width = display_width(&agent_text);
-            let line_index = lines.len();
-            let has_prompt = missing_hooks_has_copy_button(&group.agent);
-
-            if has_prompt
-                && inner_width >= display_width(ITEM_INDENT) + agent_width + 2 + LABEL_MAX_WIDTH
-            {
-                let is_copied = copied_agent.as_deref() == Some(group.agent.as_str());
-                let (label_text, label_color) = if is_copied {
-                    (COPIED_LABEL, theme.status_running)
-                } else {
-                    (COPY_LABEL, theme.status_waiting)
-                };
-
-                // Space-between layout: agent name stays on the left,
-                // the label is pushed to the right edge of the popup.
-                // The click target always covers the full `LABEL_MAX_WIDTH`
-                // slot so the hit region does not shift when the label
-                // flips between `[copy]` (6) and `[copied]` (8).
-                let head = format!("{}{}", ITEM_INDENT, agent_text);
-                let head_width = display_width(&head);
-                let label_width = display_width(label_text);
-                let label_slot_start = inner_width - LABEL_MAX_WIDTH;
-                let gap_before_label = inner_width - head_width - label_width;
-
-                // Same clipping guard as the plugin subitem path:
-                // skip the click target when this row falls outside
-                // the paragraph's visible area so hidden labels do
-                // not intercept clicks below the rendered widget.
-                if line_index < inner.height as usize {
-                    copy_targets.push(NoticesCopyTarget {
-                        area: Rect::new(
-                            inner.x + label_slot_start as u16,
-                            inner.y + line_index as u16,
-                            LABEL_MAX_WIDTH as u16,
-                            1,
-                        ),
-                        agent: group.agent.clone(),
-                    });
-                }
-
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        head,
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(ratatui::style::Modifier::BOLD),
-                    ),
-                    Span::raw(" ".repeat(gap_before_label)),
-                    Span::styled(label_text.to_string(), Style::default().fg(label_color)),
-                ]));
-            } else {
-                push_padded(
-                    &mut lines,
-                    format!("{}{}", ITEM_INDENT, agent_text),
-                    Style::default()
-                        .fg(theme.accent)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                );
-            }
-
+        let text = truncate_to_width(notice, inner_width.saturating_sub(ITEM.len()));
+        push(format!("{ITEM}{text}"), waiting, None);
+    }
+    if show_hooks {
+        push(HOOKS.into(), accent, None);
+        for group in groups {
+            let agent = truncate_to_width(&group.agent, inner_width.saturating_sub(1));
+            let button = missing_hooks_has_copy_button(&group.agent).then_some((
+                group.agent.as_str(),
+                COPY_LABEL,
+                theme.status_running,
+            ));
+            push(format!("{ITEM}{agent}"), agent_style, button);
             for hook in &group.hooks {
-                let truncated = truncate_to_width(hook, inner_width.saturating_sub(3));
-                push_padded(
-                    &mut lines,
-                    format!("{}- {}", SUBITEM_INDENT, truncated),
-                    Style::default().fg(theme.text_muted),
-                );
+                let text = truncate_to_width(hook, inner_width.saturating_sub(3));
+                push(format!("{HOOK_ITEM}{text}"), muted, None);
             }
         }
         if groups.is_empty() {
-            let empty = truncate_to_width("No missing hooks", inner_width.saturating_sub(1));
-            push_padded(
-                &mut lines,
-                format!("{}{}", ITEM_INDENT, empty),
-                Style::default().fg(theme.text_muted),
-            );
+            let text = truncate_to_width(EMPTY, inner_width.saturating_sub(1));
+            push(format!("{ITEM}{text}"), muted, None);
         }
     }
 

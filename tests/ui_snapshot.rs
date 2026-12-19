@@ -2,30 +2,17 @@
 mod test_helpers;
 
 use test_helpers::*;
-use tmux_agent_sidebar::activity::{ActivityEntry, TaskProgress, TaskStatus};
+use tmux_agent_sidebar::activity::{TaskProgress, TaskStatus};
 use tmux_agent_sidebar::group::{PaneGitInfo, RepoGroup};
 use tmux_agent_sidebar::state::{Focus, PopupState, RepoFilter, StatusFilter};
-use tmux_agent_sidebar::tmux::{
-    AgentType, PaneInfo, PaneStatus, PermissionMode, SessionInfo, WindowInfo, WorktreeMetadata,
-};
+use tmux_agent_sidebar::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode};
 
 // ─── UI Snapshot Tests ─────────────────────────────────────────────
 
 #[test]
 fn snapshot_single_agent_idle_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -46,16 +33,7 @@ fn snapshot_single_agent_idle_ui() {
 #[test]
 fn snapshot_fixed_header_without_notices() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     state.notices.missing_hook_groups.clear();
     state.rebuild_row_targets();
@@ -75,16 +53,7 @@ fn snapshot_fixed_header_without_notices() {
 fn snapshot_fixed_header_long_repo_filter_truncated() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
     let repo_name = "very-long-repository-name-that-exceeds-width";
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group(repo_name, vec![pane])];
     state.global.repo_filter = RepoFilter::Repo(repo_name.into());
     state.rebuild_row_targets();
@@ -103,16 +72,7 @@ fn snapshot_fixed_header_long_repo_filter_truncated() {
 #[test]
 fn snapshot_version_banner_does_not_duplicate_in_scroll_area() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     state.version_notice = Some(tmux_agent_sidebar::version::UpdateNotice {
         local_version: "0.2.6".into(),
@@ -140,16 +100,7 @@ fn snapshot_single_agent_running_with_elapsed() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.started_at = Some(FIXED_NOW - 125); // 2m5s ago
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "dotfiles".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.icons = tmux_agent_sidebar::ui::icons::StatusIcons::default();
     state.repo_groups = vec![make_repo_group("dotfiles", vec![pane])];
     state.rebuild_row_targets();
@@ -171,18 +122,7 @@ fn snapshot_long_topic_keeps_agent_and_elapsed_visible() {
     pane.session_name = "this-is-a-ridiculously-long-session-name-that-will-not-fit".into();
     pane.started_at = Some(FIXED_NOW - 125); // 2m5s ago
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "dotfiles".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("dotfiles", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("dotfiles", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 30);
     insta::assert_snapshot!(output, @"
@@ -203,18 +143,7 @@ fn snapshot_agent_with_prompt_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
     pane.prompt = "fix the bug".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -233,18 +162,7 @@ fn snapshot_agent_with_japanese_prompt_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.prompt = "これって今1時間経っているけど、起動して確認しても問題ない？".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 27);
     insta::assert_snapshot!(output, @"
@@ -263,64 +181,16 @@ fn snapshot_agent_with_japanese_prompt_ui() {
 #[test]
 fn snapshot_two_agents_same_window_ui() {
     let pane1 = PaneInfo {
-        pane_id: "%1".into(),
-        pane_active: true,
-        status: PaneStatus::Running,
-        attention: false,
-        agent: AgentType::Claude,
-        path: "/home/user/project".into(),
-        current_command: String::new(),
         prompt: "fix the bug".into(),
-        prompt_is_response: false,
-        started_at: None,
-        status_changed_at: None,
-        wait_reason: String::new(),
-        permission_mode: tmux_agent_sidebar::tmux::PermissionMode::Default,
-        subagents: vec![],
-        pane_pid: None,
-        worktree: WorktreeMetadata::default(),
-        session_id: None,
-        session_name: String::new(),
-        sidebar_spawned: false,
-        bg_shell_cmd: None,
-        background_tasks: vec![],
+        ..make_pane(AgentType::Claude, PaneStatus::Running)
     };
     let pane2 = PaneInfo {
         pane_id: "%2".into(),
         pane_active: false,
-        status: PaneStatus::Idle,
-        attention: false,
-        agent: AgentType::Codex,
-        path: "/home/user/project".into(),
-        current_command: String::new(),
-        prompt: String::new(),
-        prompt_is_response: false,
-        started_at: None,
-        status_changed_at: None,
-        wait_reason: String::new(),
-        permission_mode: tmux_agent_sidebar::tmux::PermissionMode::Default,
-        subagents: vec![],
-        pane_pid: None,
-        worktree: WorktreeMetadata::default(),
-        session_id: None,
-        session_name: String::new(),
-        sidebar_spawned: false,
-        bg_shell_cmd: None,
-        background_tasks: vec![],
+        ..make_pane(AgentType::Codex, PaneStatus::Idle)
     };
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane1.clone(), pane2.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane1, pane2])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane1, pane2])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -341,25 +211,7 @@ fn snapshot_two_windows_ui() {
     pane2.pane_id = "%2".into();
     pane2.pane_active = false;
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![
-            WindowInfo {
-                window_id: "@1".into(),
-                window_name: "project-a".into(),
-                window_active: true,
-                auto_rename: false,
-                panes: vec![pane1.clone()],
-            },
-            WindowInfo {
-                window_id: "@2".into(),
-                window_name: "project-b".into(),
-                window_active: false,
-                auto_rename: false,
-                panes: vec![pane2.clone()],
-            },
-        ],
-    }]);
+    let mut state = make_state();
     // Two different windows → two repo groups
     let mut group1 = make_repo_group("project-a", vec![pane1]);
     group1.has_focus = true;
@@ -387,28 +239,7 @@ fn snapshot_multi_session_ui() {
     pane2.pane_id = "%2".into();
     pane2.pane_active = false;
 
-    let mut state = make_state(vec![
-        SessionInfo {
-            session_name: "main".into(),
-            windows: vec![WindowInfo {
-                window_id: "@1".into(),
-                window_name: "dotfiles".into(),
-                window_active: true,
-                auto_rename: false,
-                panes: vec![pane1.clone()],
-            }],
-        },
-        SessionInfo {
-            session_name: "work".into(),
-            windows: vec![WindowInfo {
-                window_id: "@2".into(),
-                window_name: "api".into(),
-                window_active: false,
-                auto_rename: false,
-                panes: vec![pane2.clone()],
-            }],
-        },
-    ]);
+    let mut state = make_state();
     // Multi-session → two repo groups (sessions don't matter for rendering)
     let mut group1 = make_repo_group("dotfiles", vec![pane1]);
     group1.has_focus = true;
@@ -434,18 +265,7 @@ fn snapshot_wait_reason_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Waiting);
     pane.wait_reason = "permission_prompt".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -463,16 +283,7 @@ fn snapshot_wait_reason_ui() {
 fn snapshot_auto_rename_window_title_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "fish".into(),
-            window_active: true,
-            auto_rename: true,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     // auto_rename=true: box title comes from RepoGroup.name (path basename = "project")
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     state.rebuild_row_targets();
@@ -491,35 +302,12 @@ fn snapshot_auto_rename_window_title_ui() {
 #[test]
 fn snapshot_activity_log_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:32".into(),
-            tool: "Edit".into(),
-            label: "src/main.rs".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:31".into(),
-            tool: "Bash".into(),
-            label: "cargo build".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:30".into(),
-            tool: "Read".into(),
-            label: "Cargo.toml".into(),
-        },
+        make_activity("10:32", "Edit", "src/main.rs"),
+        make_activity("10:31", "Bash", "cargo build"),
+        make_activity("10:30", "Read", "Cargo.toml"),
     ];
 
     let output = render_to_string(&mut state, 28, 25);
@@ -538,24 +326,13 @@ fn snapshot_activity_log_ui() {
 #[test]
 fn snapshot_activity_log_long_label_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Read".into(),
-        label: "config/tmux-agent-sidebar-rs/src/very-long-filename.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity(
+        "10:32",
+        "Read",
+        "config/tmux-agent-sidebar-rs/src/very-long-filename.rs",
+    )];
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -577,18 +354,7 @@ fn snapshot_prompt_wrapping_ui() {
         "Please fix the authentication bug in the login flow that causes users to be logged out"
             .into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     select_pane(&mut state, "%1");
 
     let output = render_to_string(&mut state, 28, 27);
@@ -608,18 +374,7 @@ fn snapshot_prompt_wrapping_ui() {
 #[test]
 fn snapshot_selected_unfocused_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     select_pane(&mut state, "%1");
     state.focus_state.sidebar_focused = false;
 
@@ -639,18 +394,7 @@ fn snapshot_error_state_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Error);
     pane.prompt = "something broke".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -669,18 +413,7 @@ fn snapshot_narrow_width_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
     pane.prompt = "hello world".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "p".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 18, 25);
     insta::assert_snapshot!(output, @"
@@ -692,26 +425,6 @@ fn snapshot_narrow_width_ui() {
     │ No activity yet│
     ╰────────────────╯
     ");
-}
-
-/// Create a state with a dummy session so draw() doesn't show "No agent panes found"
-fn make_state_with_groups(
-    groups: Vec<tmux_agent_sidebar::group::RepoGroup>,
-) -> tmux_agent_sidebar::state::AppState {
-    let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "dummy".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane],
-        }],
-    }]);
-    state.repo_groups = groups;
-    state.rebuild_row_targets();
-    state
 }
 
 /// Populate the local quota state with deterministic fixtures. No real
@@ -929,16 +642,8 @@ fn snapshot_tab_band_in_the_agents_panel() {
     // The bottom panel is hidden, so the band hosts the active tab.
     state.bottom_panel_height = 0;
     state.activity.entries = vec![
-        tmux_agent_sidebar::activity::ActivityEntry {
-            timestamp: "10:32".into(),
-            tool: "Edit".into(),
-            label: "src/main.rs".into(),
-        },
-        tmux_agent_sidebar::activity::ActivityEntry {
-            timestamp: "10:31".into(),
-            tool: "Bash".into(),
-            label: "cargo test".into(),
-        },
+        make_activity("10:32", "Edit", "src/main.rs"),
+        make_activity("10:31", "Bash", "cargo test"),
     ];
 
     let output = render_to_string(&mut state, 40, 16);
@@ -1692,41 +1397,13 @@ fn snapshot_activity_all_tool_types_ui() {
     let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:07".into(),
-            tool: "Agent".into(),
-            label: "Explore codebase".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:06".into(),
-            tool: "Skill".into(),
-            label: "commit".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:05".into(),
-            tool: "ToolSearch".into(),
-            label: "select:Read".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:04".into(),
-            tool: "TaskCreate".into(),
-            label: "#1 Fix bug".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:03".into(),
-            tool: "WebFetch".into(),
-            label: "docs.rs/ratatui".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:02".into(),
-            tool: "Grep".into(),
-            label: "run_git".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:01".into(),
-            tool: "Write".into(),
-            label: "new_file.rs".into(),
-        },
+        make_activity("10:07", "Agent", "Explore codebase"),
+        make_activity("10:06", "Skill", "commit"),
+        make_activity("10:05", "ToolSearch", "select:Read"),
+        make_activity("10:04", "TaskCreate", "#1 Fix bug"),
+        make_activity("10:03", "WebFetch", "docs.rs/ratatui"),
+        make_activity("10:02", "Grep", "run_git"),
+        make_activity("10:01", "Write", "new_file.rs"),
     ];
 
     let output = render_to_string(&mut state, 28, 25);
@@ -1755,11 +1432,7 @@ fn snapshot_focus_activity_log_ui() {
     let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:00".into(),
-        tool: "Read".into(),
-        label: "file.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:00", "Read", "file.rs")];
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -2720,18 +2393,7 @@ fn snapshot_background_status_shows_bg_command_row() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Background);
     pane.bg_shell_cmd = Some("npm run dev".into());
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 32, 25);
     insta::assert_snapshot!(output, @"
@@ -2751,18 +2413,7 @@ fn snapshot_running_pane_still_shows_live_bg_command() {
     pane.started_at = Some(FIXED_NOW - 10);
     pane.bg_shell_cmd = Some("cargo watch".into());
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 32, 25);
     insta::assert_snapshot!(output, @"
@@ -2781,18 +2432,7 @@ fn snapshot_background_long_command_truncates_with_ellipsis() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Background);
     pane.bg_shell_cmd = Some("cargo run --bin very-long-command --flag --another-flag".into());
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 28, 25);
     insta::assert_snapshot!(output, @"
@@ -2812,7 +2452,7 @@ fn render_topic_fixture(agent: AgentType, selected: bool, title: &str, response:
     pane.prompt = "Fallback response or prompt is still available".into();
     pane.prompt_is_response = response;
     pane.permission_mode = PermissionMode::BypassPermissions;
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.bottom_panel_height = 0;
     state.band_enabled = false;
     state.quota_enabled = false;

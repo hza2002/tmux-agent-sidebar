@@ -30,30 +30,9 @@ pub(super) fn render_pane_lines_with_ports(
     theme: &ColorTheme,
     now: u64,
 ) -> Vec<Line<'static>> {
-    let bg = if selected {
-        Some(theme.selection_bg)
-    } else {
-        None
-    };
-    let apply_bg = |style: Style| match bg {
-        Some(c) => style.bg(c),
-        None => style,
-    };
     // The left marker `┃` spans every rendered line of the pane currently
     // focused in tmux (`active`). The sidebar cursor position (`selected`)
     // remains a separate, status-row background highlight.
-    let marker_ctx = RowCtx {
-        marker_char: if active { ACTIVE_MARKER } else { " " },
-        marker_style: if active {
-            apply_bg(Style::default().fg(theme.accent))
-        } else {
-            apply_bg(Style::default())
-        },
-        inner_width: width.saturating_sub(2),
-        theme,
-        bg,
-        active,
-    };
     let detail_ctx = RowCtx {
         marker_char: if active { ACTIVE_MARKER } else { " " },
         marker_style: if active {
@@ -66,6 +45,12 @@ pub(super) fn render_pane_lines_with_ports(
         bg: None,
         active,
     };
+
+    let mut marker_ctx = RowCtx {
+        bg: selected.then_some(theme.selection_bg),
+        ..detail_ctx
+    };
+    marker_ctx.marker_style = marker_ctx.apply_bg(detail_ctx.marker_style);
 
     let mut out: Vec<Line<'static>> = Vec::with_capacity(8);
     out.push(status_row(pane, git_info, ports, &marker_ctx, icons, now));
@@ -91,10 +76,30 @@ pub(super) fn render_pane_lines_with_ports(
 mod tests {
     use super::*;
     use crate::group::PaneGitInfo;
-    use crate::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode, WorktreeMetadata};
+    use crate::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode};
     use crate::ui::icons::StatusIcons;
     use crate::ui::text::display_width;
     use ratatui::style::Modifier;
+
+    fn pane_lines(
+        pane: &PaneInfo,
+        selected: bool,
+        width: usize,
+        theme: &ColorTheme,
+    ) -> Vec<Line<'static>> {
+        render_pane_lines_with_ports(
+            pane,
+            &PaneGitInfo::default(),
+            None,
+            None,
+            selected,
+            false,
+            width,
+            &StatusIcons::default(),
+            theme,
+            0,
+        )
+    }
 
     fn pane(permission_mode: PermissionMode, status: PaneStatus, prompt: &str) -> PaneInfo {
         pane_with_response(permission_mode, status, prompt, false)
@@ -107,27 +112,13 @@ mod tests {
         is_response: bool,
     ) -> PaneInfo {
         PaneInfo {
-            pane_id: "%1".into(),
-            pane_active: false,
             status,
-            attention: false,
             agent: AgentType::Codex,
             path: "/tmp/project".into(),
-            current_command: String::new(),
             prompt: prompt.into(),
             prompt_is_response: is_response,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
             permission_mode,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane("%1")
         }
     }
 
@@ -153,18 +144,7 @@ mod tests {
     fn render_pane_lines_shows_permission_badge() {
         let theme = ColorTheme::default();
         let pane = pane(PermissionMode::Auto, PaneStatus::Running, "");
-        let lines = render_pane_lines_with_ports(
-            &pane,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&pane, false, 40, &theme);
 
         let status = line_text(&lines[0]);
         assert!(status.contains(" codex auto"));
@@ -174,18 +154,7 @@ mod tests {
     fn render_pane_lines_shows_defer_badge() {
         let theme = ColorTheme::default();
         let pane = pane(PermissionMode::Defer, PaneStatus::Running, "");
-        let lines = render_pane_lines_with_ports(
-            &pane,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&pane, false, 40, &theme);
 
         let status = line_text(&lines[0]);
         assert!(
@@ -460,18 +429,7 @@ mod tests {
     fn render_pane_lines_keeps_idle_pane_to_one_row() {
         let theme = ColorTheme::default();
         let pane = pane(PermissionMode::Default, PaneStatus::Idle, "");
-        let lines = render_pane_lines_with_ports(
-            &pane,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&pane, false, 40, &theme);
 
         assert_eq!(lines.len(), 1);
     }
@@ -485,18 +443,7 @@ mod tests {
         let theme = ColorTheme::default();
         let mut p = pane(PermissionMode::Default, PaneStatus::Running, "");
         p.bg_shell_cmd = Some("npm run dev".into());
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            true,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, true, 40, &theme);
 
         let hint = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(
@@ -510,18 +457,7 @@ mod tests {
         let theme = ColorTheme::default();
         let mut p = pane(PermissionMode::Default, PaneStatus::Idle, "");
         p.bg_shell_cmd = Some("cargo watch".into());
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         let joined = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(
@@ -535,18 +471,7 @@ mod tests {
         let theme = ColorTheme::default();
         let mut p = pane(PermissionMode::Default, PaneStatus::Background, "");
         p.bg_shell_cmd = Some("cargo build --release".into());
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert_eq!(lines.len(), 2);
         let hint = line_text(&lines[1]);
@@ -563,18 +488,7 @@ mod tests {
         let mut p = pane(PermissionMode::Default, PaneStatus::Background, "");
         p.bg_shell_cmd = Some("cargo run --bin very-long-command-name --flag".into());
         // Narrow width forces the ellipsis path in `truncate_to_width`.
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            true,
-            false,
-            20,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, true, 20, &theme);
 
         let hint = line_text(&lines[1]);
         assert!(hint.contains("cargo run"), "command missing in {hint}");
@@ -594,18 +508,7 @@ mod tests {
             PaneStatus::Idle,
             "hello world from codex",
         );
-        let lines = render_pane_lines_with_ports(
-            &pane,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            18,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&pane, false, 18, &theme);
 
         assert!(lines.len() >= 2);
         let status = line_text(&lines[0]);
@@ -618,18 +521,7 @@ mod tests {
         let theme = ColorTheme::default();
         let mut p = pane(PermissionMode::Default, PaneStatus::Running, "test");
         p.subagents = vec!["Explore".into()];
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert!(lines.len() >= 3);
         let sub_line = line_text(&lines[1]);
@@ -658,18 +550,7 @@ mod tests {
                 label: "cargo test".into(),
             },
         ];
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &ColorTheme::default(),
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &ColorTheme::default());
         assert_eq!(
             lines[1].spans[2].style.fg,
             Some(ColorTheme::default().status_background)
@@ -687,18 +568,7 @@ mod tests {
         let theme = ColorTheme::default();
         let mut p = pane(PermissionMode::Default, PaneStatus::Running, "test");
         p.subagents = vec!["Explore #1".into(), "Plan".into(), "Explore #2".into()];
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert!(lines.len() >= 5);
         assert!(line_text(&lines[1]).contains("├ "));
@@ -715,18 +585,7 @@ mod tests {
         let mut p = pane(PermissionMode::Default, PaneStatus::Waiting, "");
         p.subagents = vec!["Explore".into()];
         p.wait_reason = "permission_prompt".into();
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert!(lines.len() >= 3);
         let sub_line = line_text(&lines[1]);
@@ -744,18 +603,7 @@ mod tests {
             "Task completed successfully",
             true,
         );
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert!(lines.len() >= 2);
         let response_line = line_text(&lines[1]);
@@ -772,18 +620,7 @@ mod tests {
             "abcdef ghijk lmnop qrstu vwxyz",
             true,
         );
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            true,
-            false,
-            20,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, true, 20, &theme);
 
         assert!(lines.len() >= 2);
         let first = line_text(&lines[1]);
@@ -797,18 +634,7 @@ mod tests {
     fn render_pane_lines_normal_prompt_not_detected_as_response() {
         let theme = ColorTheme::default();
         let p = pane(PermissionMode::Default, PaneStatus::Running, "fix the bug");
-        let lines = render_pane_lines_with_ports(
-            &p,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            false,
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&p, false, 40, &theme);
 
         assert!(lines.len() >= 2);
         let prompt_line = line_text(&lines[1]);
@@ -1179,18 +1005,7 @@ mod tests {
     fn render_pane_lines_selected_leaves_content_rows_unhighlighted() {
         let theme = ColorTheme::default();
         let pane = pane(PermissionMode::Auto, PaneStatus::Running, "do work");
-        let lines = render_pane_lines_with_ports(
-            &pane,
-            &PaneGitInfo::default(),
-            None,
-            None,
-            true, // selected
-            false,
-            40,
-            &StatusIcons::default(),
-            &theme,
-            0,
-        );
+        let lines = pane_lines(&pane, true, 40, &theme);
 
         assert!(
             lines

@@ -2,7 +2,7 @@ use crate::event::{AgentEvent, AgentEventKind, BackgroundTask, EventAdapter, Wor
 use crate::tmux::CLAUDE_AGENT;
 use serde_json::Value;
 
-use super::{HookRegistration, json_str};
+use super::{HookRegistration, hook, json_str};
 
 /// Parse optional worktree object from hook payload.
 /// Returns None if the "worktree" field is missing or not an object.
@@ -93,76 +93,20 @@ impl ClaudeAdapter {
     /// entry where the upstream trigger and the internal kind have
     /// different names.
     pub const HOOK_REGISTRATIONS: &'static [HookRegistration] = &[
-        HookRegistration {
-            trigger: "SessionStart",
-            matcher: None,
-            kind: AgentEventKind::SessionStart,
-        },
-        HookRegistration {
-            trigger: "SessionEnd",
-            matcher: None,
-            kind: AgentEventKind::SessionEnd,
-        },
-        HookRegistration {
-            trigger: "UserPromptSubmit",
-            matcher: None,
-            kind: AgentEventKind::UserPromptSubmit,
-        },
-        HookRegistration {
-            trigger: "Notification",
-            matcher: None,
-            kind: AgentEventKind::Notification,
-        },
-        HookRegistration {
-            trigger: "Stop",
-            matcher: None,
-            kind: AgentEventKind::Stop,
-        },
-        HookRegistration {
-            trigger: "StopFailure",
-            matcher: None,
-            kind: AgentEventKind::StopFailure,
-        },
-        HookRegistration {
-            trigger: "PermissionDenied",
-            matcher: None,
-            kind: AgentEventKind::PermissionDenied,
-        },
-        HookRegistration {
-            trigger: "CwdChanged",
-            matcher: None,
-            kind: AgentEventKind::CwdChanged,
-        },
-        HookRegistration {
-            trigger: "SubagentStart",
-            matcher: None,
-            kind: AgentEventKind::SubagentStart,
-        },
-        HookRegistration {
-            trigger: "SubagentStop",
-            matcher: None,
-            kind: AgentEventKind::SubagentStop,
-        },
-        HookRegistration {
-            trigger: "PostToolUse",
-            matcher: None,
-            kind: AgentEventKind::ActivityLog,
-        },
-        HookRegistration {
-            trigger: "TaskCreated",
-            matcher: None,
-            kind: AgentEventKind::TaskCreated,
-        },
-        HookRegistration {
-            trigger: "TaskCompleted",
-            matcher: None,
-            kind: AgentEventKind::TaskCompleted,
-        },
-        HookRegistration {
-            trigger: "TeammateIdle",
-            matcher: None,
-            kind: AgentEventKind::TeammateIdle,
-        },
+        hook("SessionStart", AgentEventKind::SessionStart),
+        hook("SessionEnd", AgentEventKind::SessionEnd),
+        hook("UserPromptSubmit", AgentEventKind::UserPromptSubmit),
+        hook("Notification", AgentEventKind::Notification),
+        hook("Stop", AgentEventKind::Stop),
+        hook("StopFailure", AgentEventKind::StopFailure),
+        hook("PermissionDenied", AgentEventKind::PermissionDenied),
+        hook("CwdChanged", AgentEventKind::CwdChanged),
+        hook("SubagentStart", AgentEventKind::SubagentStart),
+        hook("SubagentStop", AgentEventKind::SubagentStop),
+        hook("PostToolUse", AgentEventKind::ActivityLog),
+        hook("TaskCreated", AgentEventKind::TaskCreated),
+        hook("TaskCompleted", AgentEventKind::TaskCompleted),
+        hook("TeammateIdle", AgentEventKind::TeammateIdle),
     ];
 }
 

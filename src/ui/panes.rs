@@ -269,22 +269,6 @@ const SPAWN_MODAL_EXPANDED_MIN_HEIGHT: u16 = 12;
 /// Border rows contributed to the total popup height (top + bottom).
 const POPUP_BORDER_ROWS: u16 = 2;
 
-// Row offsets inside the inner area of the compact popup.
-const COMPACT_TASK_Y: u16 = 0;
-const COMPACT_AGENT_Y: u16 = 1;
-const COMPACT_MODE_Y: u16 = 2;
-const COMPACT_ERROR_Y: u16 = 3;
-
-// Row offsets inside the inner area of the expanded Vercel popup.
-// Each section is label → value with a blank spacer between them.
-const EXP_TASK_LABEL_Y: u16 = 1;
-const EXP_TASK_VALUE_Y: u16 = 2;
-const EXP_AGENT_LABEL_Y: u16 = 4;
-const EXP_AGENT_VALUE_Y: u16 = 5;
-const EXP_MODE_LABEL_Y: u16 = 7;
-const EXP_MODE_VALUE_Y: u16 = 8;
-const EXP_ERROR_Y: u16 = 10;
-
 pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, area: Rect) {
     let PopupState::SpawnInput {
         input,
@@ -298,10 +282,6 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
     else {
         return;
     };
-    let input = input.clone();
-    let field = *field;
-    let anchor_y = *anchor_y;
-    let error = error.clone();
     let agent = crate::worktree::AGENTS
         .get(*agent_idx)
         .copied()
@@ -312,16 +292,14 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
         .unwrap_or("");
     let theme = &state.theme;
 
-    let popup_width = area.width.min(32).max(area.width.min(14));
+    let popup_width = area.width.min(32);
     let compact = area.height < SPAWN_MODAL_EXPANDED_MIN_HEIGHT;
     let content_rows: u16 = if compact { 4 } else { 10 };
-    let error_rows: u16 = if error.is_some() { 1 } else { 0 };
-    let popup_height = content_rows + error_rows + POPUP_BORDER_ROWS;
+    let popup_height = content_rows + u16::from(error.is_some()) + POPUP_BORDER_ROWS;
     let popup_rect = match anchor_y {
-        Some(y) => anchor_below(area, y, popup_width, popup_height),
+        Some(y) => anchor_below(area, *y, popup_width, popup_height),
         None => center_popup(area, popup_width, popup_height),
     };
-    state.popup.set_spawn_input_area(Some(popup_rect));
 
     frame.render_widget(Clear, popup_rect);
     let title_trunc = truncate_to_width(
@@ -343,7 +321,7 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
 
     // Row 0 is left blank as a top gutter in expanded mode. Content
     // rows get one column of left padding so they don't hug the border.
-    let render_at = |frame: &mut Frame, y_offset: u16, spans: Vec<Span<'_>>| {
+    let mut render_at = |y_offset: u16, spans: Vec<Span<'_>>| {
         if y_offset < inner.height {
             let row = Rect::new(
                 inner.x + 1,
@@ -355,84 +333,48 @@ pub(super) fn render_spawn_input_popup(frame: &mut Frame, state: &mut AppState, 
         }
     };
 
-    let label_style = |target: SpawnField| {
-        let base = Style::default().add_modifier(Modifier::BOLD);
-        if field == target {
-            base.fg(theme.accent)
+    let width = inner.width.saturating_sub(2) as usize;
+    let task = tail_fit(input, width.saturating_sub(1));
+    let agent = truncate_to_width(agent, width);
+    let mode = truncate_to_width(mode, width);
+    // Compact fields take one row. Expanded fields use label, value and spacer.
+    let mut y = u16::from(!compact);
+    for (target, label, value) in [
+        (SpawnField::Task, "NAME", task),
+        (SpawnField::Agent, "AGENT", agent),
+        (SpawnField::Mode, "MODE", mode),
+    ] {
+        let active = *field == target;
+        if !compact {
+            let color = if active {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
+            let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+            render_at(y, vec![Span::styled(label, style)]);
+            y += 1;
+        }
+        let color = if active {
+            theme.text_active
         } else {
-            base.fg(theme.text_muted)
+            theme.text_muted
+        };
+        let mut spans = vec![Span::styled(value, Style::default().fg(color))];
+        if active && target == SpawnField::Task {
+            spans.push(Span::styled("█", Style::default().fg(theme.accent)));
         }
-    };
-    let value_style = |target: SpawnField| {
-        if field == target {
-            Style::default().fg(theme.text_active)
-        } else {
-            Style::default().fg(theme.text_muted)
-        }
-    };
-
-    let content_width = inner.width.saturating_sub(2) as usize;
-    let visible_input = tail_fit(&input, content_width.saturating_sub(1));
-    let mut task_spans: Vec<Span<'_>> =
-        vec![Span::styled(visible_input, value_style(SpawnField::Task))];
-    if field == SpawnField::Task {
-        task_spans.push(Span::styled("█", Style::default().fg(theme.accent)));
+        render_at(y, spans);
+        y += if compact { 1 } else { 2 };
     }
-    let agent_value = truncate_to_width(agent, content_width);
-    let mode_value = truncate_to_width(mode, content_width);
-    let error_spans = error.as_ref().map(|err| {
-        vec![Span::styled(
-            truncate_to_width(err, content_width),
-            Style::default().fg(theme.status_error),
-        )]
-    });
-
-    if compact {
-        render_at(frame, COMPACT_TASK_Y, task_spans);
+    if let Some(err) = error {
+        let text = truncate_to_width(err, width);
         render_at(
-            frame,
-            COMPACT_AGENT_Y,
-            vec![Span::styled(agent_value, value_style(SpawnField::Agent))],
+            y,
+            vec![Span::styled(text, Style::default().fg(theme.status_error))],
         );
-        render_at(
-            frame,
-            COMPACT_MODE_Y,
-            vec![Span::styled(mode_value, value_style(SpawnField::Mode))],
-        );
-        if let Some(err) = error_spans {
-            render_at(frame, COMPACT_ERROR_Y, err);
-        }
-    } else {
-        render_at(
-            frame,
-            EXP_TASK_LABEL_Y,
-            vec![Span::styled("NAME", label_style(SpawnField::Task))],
-        );
-        render_at(frame, EXP_TASK_VALUE_Y, task_spans);
-        render_at(
-            frame,
-            EXP_AGENT_LABEL_Y,
-            vec![Span::styled("AGENT", label_style(SpawnField::Agent))],
-        );
-        render_at(
-            frame,
-            EXP_AGENT_VALUE_Y,
-            vec![Span::styled(agent_value, value_style(SpawnField::Agent))],
-        );
-        render_at(
-            frame,
-            EXP_MODE_LABEL_Y,
-            vec![Span::styled("MODE", label_style(SpawnField::Mode))],
-        );
-        render_at(
-            frame,
-            EXP_MODE_VALUE_Y,
-            vec![Span::styled(mode_value, value_style(SpawnField::Mode))],
-        );
-        if let Some(err) = error_spans {
-            render_at(frame, EXP_ERROR_Y, err);
-        }
     }
+    state.popup.set_spawn_input_area(Some(popup_rect));
 }
 
 /// Keep only the trailing `max_width` display cells of `text` so the

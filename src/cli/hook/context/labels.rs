@@ -64,6 +64,7 @@ pub(in crate::cli::hook) fn repo_label_from_path(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::hook::context::make_ctx;
     use crate::event::WorktreeInfo;
 
     #[test]
@@ -90,14 +91,7 @@ mod tests {
             original_repo_dir: "/home/user/repo".into(),
         });
         let session_id = None;
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/tmp/wt/src",
-            permission_mode: "default",
-            worktree: &wt,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("claude", "/tmp/wt/src", "default", &wt, &session_id);
         assert_eq!(repo_label_from_ctx(&ctx), Some("repo".into()));
     }
 
@@ -130,14 +124,7 @@ mod tests {
             original_repo_dir: "/home/user/repo".into(),
         });
         let session_id = None;
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/tmp/wt/src",
-            permission_mode: "default",
-            worktree: &wt,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("claude", "/tmp/wt/src", "default", &wt, &session_id);
         assert_eq!(branch_label_from_ctx(&ctx), Some("feature/xyz".into()));
     }
 

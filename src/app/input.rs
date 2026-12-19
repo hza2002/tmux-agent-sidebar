@@ -745,30 +745,12 @@ mod tests {
     #[test]
     fn shift_z_folds_only_the_selected_panes_repo_and_keeps_the_global_mode() {
         use crate::group::PaneGitInfo;
-        use crate::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode, WorktreeMetadata};
+        use crate::tmux::{PaneInfo, PaneStatus};
 
         let idle = PaneInfo {
-            pane_id: "%1".into(),
-            pane_active: false,
             status: PaneStatus::Idle,
-            attention: false,
-            agent: AgentType::Claude,
             path: "/repo".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane("%1")
         };
         let mut state = AppState::new("%99".into());
         state.repo_groups = vec![RepoGroup {

@@ -7,9 +7,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::AppState;
-use crate::ui::colors::{
-    GRUVBOX_BRIGHT_GREEN, GRUVBOX_DARK2, GRUVBOX_MATERIAL_ORANGE, GRUVBOX_MATERIAL_RED,
-};
+use crate::ui::colors::ColorTheme;
 
 /// Pet animation state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +27,6 @@ pub const CHAIR_DESK_GAP: u16 = 1;
 pub const MAX_PAPER_HEIGHT: u16 = 2;
 /// Ticks between idle bobs (~8 seconds at 200ms tick).
 pub const BOB_INTERVAL: usize = 40;
-const PET_BODY: Color = GRUVBOX_MATERIAL_ORANGE;
-const PET_EYE: Color = GRUVBOX_BRIGHT_GREEN;
-const PET_NOSE: Color = GRUVBOX_MATERIAL_RED;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdleMotion {
@@ -41,349 +36,87 @@ enum IdleMotion {
     Wave,
 }
 
-fn sitting_sprite() -> Vec<Line<'static>> {
+/// Idle and walking poses share a face. Keep spaces unstyled, including the
+/// trailing cells that clear the previous stride.
+fn front_sprite(
+    theme: &ColorTheme,
+    ears: &'static str,
+    eye: &'static str,
+    feet: &'static str,
+) -> Vec<Line<'static>> {
+    let body = Style::new().fg(theme.pet_body);
+    let eyes = Style::new().fg(theme.pet_eye);
+    let body_row = |text: &'static str| {
+        text.char_indices()
+            .map(|(i, ch)| {
+                if ch == ' ' {
+                    Span::raw(" ")
+                } else {
+                    Span::styled(&text[i..i + ch.len_utf8()], body)
+                }
+            })
+            .collect::<Line>()
+    };
     vec![
+        body_row(ears),
         Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
+            Span::styled("▄", body),
+            Span::styled(eye, eyes),
+            Span::styled("▀", Style::new().fg(theme.pet_nose)),
+            Span::styled(eye, eyes),
+            Span::styled("▄", body),
         ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-        ]),
+        body_row(feet),
     ]
 }
 
-fn sitting_sprite_blink() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("─", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("─", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-        ]),
-    ]
+fn idle_sprite(theme: &ColorTheme, motion: IdleMotion) -> Vec<Line<'static>> {
+    match motion {
+        IdleMotion::Wave => front_sprite(theme, " ▄▘ ▄", "▀", " ▀ ▀"),
+        IdleMotion::Blink => front_sprite(theme, " ▄ ▄", "─", " ▀ ▀"),
+        IdleMotion::Jump | IdleMotion::Rest => front_sprite(theme, " ▄ ▄", "▀", " ▀ ▀"),
+    }
 }
 
-fn sitting_sprite_wave() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▘", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▀", Style::new().fg(PET_BODY)),
-        ]),
-    ]
+fn walking_right(theme: &ColorTheme, frame: usize) -> Vec<Line<'static>> {
+    match frame {
+        2 => front_sprite(theme, " ▄ ▄", "▀", "▗ ▖  "),
+        3 => front_sprite(theme, " ▄▘ ▄", "▀", "▘ ▗  "),
+        _ => front_sprite(theme, " ▄ ▄", "▀", "▖ ▗  "),
+    }
 }
 
-fn walking_right_1() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▖", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::raw(" "),
-        ]),
-    ]
-}
-
-fn walking_right_2() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▖", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::raw(" "),
-        ]),
-    ]
-}
-
-fn walking_right_3() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▘", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▘", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::raw(" "),
-        ]),
-    ]
-}
-
-fn walking_left_1() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::raw(" "),
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▖", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-        ]),
-    ]
-}
-
-fn walking_left_2() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::raw(" "),
-            Span::styled("▖", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-        ]),
-    ]
-}
-
-fn walking_left_3() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▝", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▀", Style::new().fg(PET_NOSE)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▖", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-            Span::styled("▗", Style::new().fg(PET_BODY)),
-            Span::raw(" "),
-        ]),
-    ]
+fn walking_left(theme: &ColorTheme, frame: usize) -> Vec<Line<'static>> {
+    match frame {
+        2 => front_sprite(theme, " ▄ ▄", "▀", "  ▖ ▗ "),
+        3 => front_sprite(theme, " ▄▝ ▄", "▀", " ▖ ▗ "),
+        _ => front_sprite(theme, " ▄ ▄", "▀", "  ▗ ▖ "),
+    }
 }
 
 /// Working sprite: pet seated sideways at the desk.
-fn working_sprite_1() -> Vec<Line<'static>> {
+fn working_sprite(theme: &ColorTheme, frame: usize, lifted: bool) -> Vec<Line<'static>> {
+    let hand = match frame {
+        2 => "─",
+        3 => "╶",
+        _ if lifted => "╷",
+        _ => "╴",
+    };
+    let body = Style::new().fg(theme.pet_body);
     vec![
+        Line::from(vec![Span::raw(" "), Span::styled("▄▄", body)]),
         Line::from(vec![
             Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
+            Span::styled("█", body),
+            Span::styled("▀", Style::new().fg(theme.pet_eye)),
+            Span::styled(hand, body),
         ]),
         Line::from(vec![
             Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("╴", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
+            Span::styled("▀▀", body.bg(theme.pet_chair)),
         ]),
     ]
 }
-
-fn working_sprite_2() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("─", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
-        ]),
-    ]
-}
-
-fn working_sprite_3() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("╶", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
-        ]),
-    ]
-}
-
-fn working_sprite_lifted_1() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("╷", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
-        ]),
-    ]
-}
-
-fn working_sprite_lifted_2() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("─", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
-        ]),
-    ]
-}
-
-fn working_sprite_lifted_3() -> Vec<Line<'static>> {
-    vec![
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▄▄", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("█", Style::new().fg(PET_BODY)),
-            Span::styled("▀", Style::new().fg(PET_EYE)),
-            Span::styled("╶", Style::new().fg(PET_BODY)),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▀▀", Style::new().fg(PET_BODY).bg(CHAIR_COLOR)),
-        ]),
-    ]
-}
-
-const CHAIR_COLOR: Color = GRUVBOX_DARK2;
 
 /// Desk: top plate + legs.
 fn desk_sprite(color: Color) -> Vec<Line<'static>> {
@@ -433,88 +166,6 @@ fn working_paper_lift(state: &AppState) -> u16 {
     }
 }
 
-fn working_sprite(state: &AppState) -> Vec<Line<'static>> {
-    let lifted = working_paper_lift(state) == 1;
-    match state.pet_frame {
-        1 => {
-            if lifted {
-                working_sprite_lifted_1()
-            } else {
-                working_sprite_1()
-            }
-        }
-        2 => {
-            if lifted {
-                working_sprite_lifted_2()
-            } else {
-                working_sprite_2()
-            }
-        }
-        3 => {
-            if lifted {
-                working_sprite_lifted_3()
-            } else {
-                working_sprite_3()
-            }
-        }
-        _ => {
-            if lifted {
-                working_sprite_lifted_1()
-            } else {
-                working_sprite_1()
-            }
-        }
-    }
-}
-
-fn recolor_sprite(
-    lines: Vec<Line<'static>>,
-    body: Color,
-    eye: Color,
-    nose: Color,
-    chair: Color,
-) -> Vec<Line<'static>> {
-    lines
-        .into_iter()
-        .map(|line| {
-            let spans = line
-                .spans
-                .into_iter()
-                .map(|mut span| {
-                    if span.style.fg == Some(PET_BODY) {
-                        span.style = span.style.fg(body);
-                    } else if span.style.fg == Some(PET_EYE) {
-                        span.style = span.style.fg(eye);
-                    } else if span.style.fg == Some(PET_NOSE) {
-                        span.style = span.style.fg(nose);
-                    }
-                    if span.style.bg == Some(CHAIR_COLOR) {
-                        span.style = span.style.bg(chair);
-                    }
-                    span
-                })
-                .collect::<Vec<_>>();
-            Line::from(spans)
-        })
-        .collect()
-}
-
-fn idle_sprite(motion: IdleMotion) -> Vec<Line<'static>> {
-    match motion {
-        IdleMotion::Wave => sitting_sprite_wave(),
-        IdleMotion::Blink => sitting_sprite_blink(),
-        IdleMotion::Jump | IdleMotion::Rest => sitting_sprite(),
-    }
-}
-
-fn walking_sprite_frame(state: &crate::state::AppState) -> usize {
-    match state.pet_frame {
-        2 => 2,
-        3 => 3,
-        _ => 1,
-    }
-}
-
 fn walking_vertical_lift(state: &crate::state::AppState) -> u16 {
     let is_walking = matches!(state.pet_state, PetState::WalkRight | PetState::WalkLeft);
     if is_walking
@@ -557,29 +208,13 @@ pub fn draw_pet(frame: &mut Frame, state: &AppState, bottom_area: Rect, running_
     let chair_x = desk_x.saturating_sub(CHAIR_WIDTH + CHAIR_DESK_GAP);
 
     // --- Draw pet first (so desk/chair render on top if overlapping) ---
+    let paper_lift = working_paper_lift(state);
     let sprite_lines = match state.pet_state {
-        PetState::Idle => idle_sprite(idle_motion(state)),
-        PetState::WalkRight => match walking_sprite_frame(state) {
-            1 => walking_right_1(),
-            2 => walking_right_2(),
-            3 => walking_right_3(),
-            _ => walking_right_1(),
-        },
-        PetState::Working => working_sprite(state),
-        PetState::WalkLeft => match walking_sprite_frame(state) {
-            1 => walking_left_1(),
-            2 => walking_left_2(),
-            3 => walking_left_3(),
-            _ => walking_left_1(),
-        },
+        PetState::Idle => idle_sprite(&state.theme, idle_motion(state)),
+        PetState::WalkRight => walking_right(&state.theme, state.pet_frame),
+        PetState::WalkLeft => walking_left(&state.theme, state.pet_frame),
+        PetState::Working => working_sprite(&state.theme, state.pet_frame, paper_lift == 1),
     };
-    let sprite_lines = recolor_sprite(
-        sprite_lines,
-        state.theme.pet_body,
-        state.theme.pet_eye,
-        state.theme.pet_nose,
-        state.theme.pet_chair,
-    );
 
     let sprite_height = sprite_lines.len() as u16;
     let pet_y = match state.pet_state {
@@ -614,10 +249,10 @@ pub fn draw_pet(frame: &mut Frame, state: &AppState, bottom_area: Rect, running_
     if running_count > 0 {
         let papers = paper_sprite(running_count, state.theme.pet_paper);
         if !papers.is_empty() {
-            let paper_y = desk_y.saturating_sub(papers.len() as u16 + working_paper_lift(state));
+            let paper_y = desk_y.saturating_sub(papers.len() as u16 + paper_lift);
             let paper_x = desk_x
                 + 1
-                + if working_paper_lift(state) == 1 {
+                + if paper_lift == 1 {
                     state.pet_working_paper_x_offset
                 } else {
                     0
@@ -671,55 +306,55 @@ mod tests {
 
     #[test]
     fn sprite_sitting() {
-        let s = sprite_to_string(&sitting_sprite());
+        let s = sprite_to_string(&idle_sprite(&ColorTheme::default(), IdleMotion::Rest));
         assert_eq!(s, [" ▄ ▄", "▄▀▀▀▄", " ▀ ▀",].join("\n"));
     }
 
     #[test]
     fn sprite_walking_right_frame1() {
-        let s = sprite_to_string(&walking_right_1());
+        let s = sprite_to_string(&walking_right(&ColorTheme::default(), 1));
         assert_eq!(s, [" ▄ ▄", "▄▀▀▀▄", "▖ ▗  ",].join("\n"));
     }
 
     #[test]
     fn sprite_walking_right_frame2() {
-        let s = sprite_to_string(&walking_right_2());
+        let s = sprite_to_string(&walking_right(&ColorTheme::default(), 2));
         assert_eq!(s, [" ▄ ▄", "▄▀▀▀▄", "▗ ▖  ",].join("\n"));
     }
 
     #[test]
     fn sprite_working_frame1() {
-        let s = sprite_to_string(&working_sprite_1());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 1, false));
         assert_eq!(s, [" ▄▄", " █▀╴", " ▀▀",].join("\n"));
     }
 
     #[test]
     fn sprite_working_frame2() {
-        let s = sprite_to_string(&working_sprite_2());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 2, false));
         assert_eq!(s, [" ▄▄", " █▀─", " ▀▀",].join("\n"));
     }
 
     #[test]
     fn sprite_working_frame3() {
-        let s = sprite_to_string(&working_sprite_3());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 3, false));
         assert_eq!(s, [" ▄▄", " █▀╶", " ▀▀",].join("\n"));
     }
 
     #[test]
     fn sprite_working_lifted_frame1() {
-        let s = sprite_to_string(&working_sprite_lifted_1());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 1, true));
         assert_eq!(s, [" ▄▄", " █▀╷", " ▀▀",].join("\n"));
     }
 
     #[test]
     fn sprite_working_lifted_frame2() {
-        let s = sprite_to_string(&working_sprite_lifted_2());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 2, true));
         assert_eq!(s, [" ▄▄", " █▀─", " ▀▀",].join("\n"));
     }
 
     #[test]
     fn sprite_working_lifted_frame3() {
-        let s = sprite_to_string(&working_sprite_lifted_3());
+        let s = sprite_to_string(&working_sprite(&ColorTheme::default(), 3, true));
         assert_eq!(s, [" ▄▄", " █▀╶", " ▀▀",].join("\n"));
     }
 
@@ -753,21 +388,41 @@ mod tests {
 
     #[test]
     fn all_sprites_have_3_lines() {
-        assert_eq!(sitting_sprite().len(), 3);
-        assert_eq!(sitting_sprite_blink().len(), 3);
-        assert_eq!(sitting_sprite_wave().len(), 3);
-        assert_eq!(walking_right_1().len(), 3);
-        assert_eq!(walking_right_2().len(), 3);
-        assert_eq!(walking_right_3().len(), 3);
-        assert_eq!(walking_left_1().len(), 3);
-        assert_eq!(walking_left_2().len(), 3);
-        assert_eq!(walking_left_3().len(), 3);
-        assert_eq!(working_sprite_1().len(), 3);
-        assert_eq!(working_sprite_2().len(), 3);
-        assert_eq!(working_sprite_3().len(), 3);
-        assert_eq!(working_sprite_lifted_1().len(), 3);
-        assert_eq!(working_sprite_lifted_2().len(), 3);
-        assert_eq!(working_sprite_lifted_3().len(), 3);
+        let theme = ColorTheme::default();
+        assert_eq!(idle_sprite(&theme, IdleMotion::Rest).len(), 3);
+        assert_eq!(idle_sprite(&theme, IdleMotion::Blink).len(), 3);
+        assert_eq!(idle_sprite(&theme, IdleMotion::Wave).len(), 3);
+        assert_eq!(walking_right(&theme, 1).len(), 3);
+        assert_eq!(walking_right(&theme, 2).len(), 3);
+        assert_eq!(walking_right(&theme, 3).len(), 3);
+        assert_eq!(walking_left(&theme, 1).len(), 3);
+        assert_eq!(walking_left(&theme, 2).len(), 3);
+        assert_eq!(walking_left(&theme, 3).len(), 3);
+        assert_eq!(working_sprite(&theme, 1, false).len(), 3);
+        assert_eq!(working_sprite(&theme, 2, false).len(), 3);
+        assert_eq!(working_sprite(&theme, 3, false).len(), 3);
+        assert_eq!(working_sprite(&theme, 1, true).len(), 3);
+        assert_eq!(working_sprite(&theme, 2, true).len(), 3);
+        assert_eq!(working_sprite(&theme, 3, true).len(), 3);
+    }
+
+    #[test]
+    fn sprite_uses_custom_colors_and_keeps_spaces_unstyled() {
+        let theme = ColorTheme {
+            pet_body: Color::Blue,
+            pet_eye: Color::Red,
+            pet_nose: Color::Yellow,
+            pet_chair: Color::Green,
+            ..ColorTheme::default()
+        };
+        let walking = walking_right(&theme, 3);
+        assert_eq!(walking[1].spans[0].style.fg, Some(theme.pet_body));
+        assert_eq!(walking[1].spans[1].style.fg, Some(theme.pet_eye));
+        assert_eq!(walking[1].spans[2].style.fg, Some(theme.pet_nose));
+        assert_eq!(walking[2].spans[4].style, Style::default());
+        let seated = working_sprite(&theme, 1, true);
+        assert_eq!(seated[2].spans[1].style.bg, Some(theme.pet_chair));
+        assert_eq!(seated[2].spans[1].style.fg, Some(theme.pet_body));
     }
 
     #[test]
@@ -786,33 +441,34 @@ mod tests {
 
     #[test]
     fn sprite_sitting_blink() {
-        let s = sprite_to_string(&sitting_sprite_blink());
+        let s = sprite_to_string(&idle_sprite(&ColorTheme::default(), IdleMotion::Blink));
         assert_eq!(s, [" ▄ ▄", "▄─▀─▄", " ▀ ▀",].join("\n"));
     }
 
     #[test]
     fn sprite_sitting_wave() {
-        let s = sprite_to_string(&sitting_sprite_wave());
+        let s = sprite_to_string(&idle_sprite(&ColorTheme::default(), IdleMotion::Wave));
         assert_eq!(s, [" ▄▘ ▄", "▄▀▀▀▄", " ▀ ▀",].join("\n"));
     }
 
     #[test]
     fn idle_sprite_cycles_through_idle_poses() {
+        let theme = ColorTheme::default();
         assert_eq!(
-            sprite_to_string(&idle_sprite(IdleMotion::Rest)),
-            sprite_to_string(&sitting_sprite())
+            sprite_to_string(&idle_sprite(&theme, IdleMotion::Rest)),
+            sprite_to_string(&front_sprite(&theme, " ▄ ▄", "▀", " ▀ ▀"))
         );
         assert_eq!(
-            sprite_to_string(&idle_sprite(IdleMotion::Jump)),
-            sprite_to_string(&sitting_sprite())
+            sprite_to_string(&idle_sprite(&theme, IdleMotion::Jump)),
+            sprite_to_string(&front_sprite(&theme, " ▄ ▄", "▀", " ▀ ▀"))
         );
         assert_eq!(
-            sprite_to_string(&idle_sprite(IdleMotion::Blink)),
-            sprite_to_string(&sitting_sprite_blink())
+            sprite_to_string(&idle_sprite(&theme, IdleMotion::Blink)),
+            sprite_to_string(&front_sprite(&theme, " ▄ ▄", "─", " ▀ ▀"))
         );
         assert_eq!(
-            sprite_to_string(&idle_sprite(IdleMotion::Wave)),
-            sprite_to_string(&sitting_sprite_wave())
+            sprite_to_string(&idle_sprite(&theme, IdleMotion::Wave)),
+            sprite_to_string(&front_sprite(&theme, " ▄▘ ▄", "▀", " ▀ ▀"))
         );
     }
 

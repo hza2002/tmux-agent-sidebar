@@ -210,6 +210,7 @@ pub(in crate::cli::hook) fn on_background_permission(pane: &str, wait_reason: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::hook::context::make_ctx;
 
     #[test]
     fn repeated_parent_requests_under_child_overlay_keep_both_ages() {
@@ -225,14 +226,7 @@ mod tests {
             tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
             tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, parent_reason);
             tmux::test_mock::set(pane, tmux::PANE_STATUS_CHANGED_AT, "100000");
-            let ctx = AgentContext {
-                background_tasks: None,
-                agent: "codex",
-                cwd: "/repo",
-                permission_mode: "default",
-                worktree: &None,
-                session_id: &session_id,
-            };
+            let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
             let notifications = desktop_notification::DesktopNotificationSettings {
                 enabled: false,
                 events: Default::default(),
@@ -295,14 +289,7 @@ mod tests {
     fn on_notification_meta_only_skips_status_and_attention() {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_META";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -332,14 +319,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "sess");
         tmux::test_mock::set(pane, tmux::PANE_COMPLETED_TURN_ID, "turn-1");
         let session_id = Some("sess".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -354,14 +334,7 @@ mod tests {
         let pane = "%PERM_SESSION";
         tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "current");
         let session_id = Some("stale".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -377,14 +350,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "sess");
         tmux::test_mock::set(pane, tmux::PANE_TURN_ID, "turn-2");
         let session_id = Some("sess".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -406,14 +372,7 @@ mod tests {
         let pane = "%PERM_TURN";
         tmux::test_mock::set(pane, tmux::PANE_TURN_ID, "current");
         let session_id = Some("sess".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -426,14 +385,7 @@ mod tests {
     fn on_notification_sets_waiting_status_and_reason() {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_WAIT";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -464,14 +416,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_BG_PREEMPT";
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "cargo test");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -495,14 +440,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_PERM_OVER_BG";
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "cargo test");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -528,14 +466,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_PERM_PLAIN_OVER_BG";
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "cargo test");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -557,14 +488,7 @@ mod tests {
     fn on_notification_soft_reason_without_bg_preserves_status() {
         let _guard = tmux::test_mock::install();
         let pane = "%NOTIF_SOFT_NO_BG";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -586,14 +510,7 @@ mod tests {
         let pane = "%NOTIF_STALE";
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
 
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -610,14 +527,7 @@ mod tests {
     fn on_permission_denied_records_permission_denied_wait_reason() {
         let _guard = tmux::test_mock::install();
         let pane = "%PD";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -639,14 +549,7 @@ mod tests {
         let pane = "%PERMRES";
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "kimi",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("kimi", "/repo", "default", &None, &None);
         on_permission_result(pane, &ctx, None);
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -671,14 +574,7 @@ mod tests {
             tmux::PANE_WAIT_REASON,
             tmux::WAIT_REASON_RESPONSE_READY,
         );
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "kimi",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("kimi", "/repo", "default", &None, &None);
         on_permission_result(pane, &ctx, None);
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -697,14 +593,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_COMPLETED_TURN_ID, "legacy");
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "waiting");
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "kimi",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("kimi", "/repo", "default", &None, &None);
         on_permission_result(pane, &ctx, None);
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -717,14 +606,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%ATTENTION_CHILD";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "Explore:child");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),

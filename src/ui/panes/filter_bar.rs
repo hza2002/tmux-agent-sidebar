@@ -3,98 +3,56 @@ use ratatui::{
     text::{Line, Span},
 };
 
-use crate::state::{AppState, RepoFilter, StatusFilter};
-use crate::tmux::PaneStatus;
+use crate::state::{AppState, RepoFilter};
 
 use crate::ui::text::{display_width, truncate_to_width};
 use crate::ui::{FILTER_GROUP_GAP, FILTER_ICON_COUNT_GAP};
 
-/// Render the status filter bar.
-pub(super) fn render_filter_bar<'a>(state: &AppState) -> Line<'a> {
+/// Stop before the first incomplete group. Custom icons may span multiple cells.
+fn filter_spans(state: &AppState, max_width: usize) -> (Vec<Span<'static>>, usize) {
     let theme = &state.theme;
     let icons = &state.icons;
-    let (all, running, background, waiting, idle, error) = state.status_counts();
-
-    let icon_for = |s: PaneStatus| (icons.status_icon(&s), theme.status_color(&s, false));
-    let items: Vec<(StatusFilter, (&str, ratatui::style::Color), usize)> = vec![
-        (StatusFilter::All, (icons.all_icon(), theme.status_all), all),
-        (
-            StatusFilter::Running,
-            icon_for(PaneStatus::Running),
-            running,
-        ),
-        (
-            StatusFilter::Background,
-            icon_for(PaneStatus::Background),
-            background,
-        ),
-        (
-            StatusFilter::Waiting,
-            icon_for(PaneStatus::Waiting),
-            waiting,
-        ),
-        (StatusFilter::Idle, icon_for(PaneStatus::Idle), idle),
-        (StatusFilter::Error, icon_for(PaneStatus::Error), error),
-    ];
-
-    let mut spans: Vec<Span<'a>> = Vec::new();
-
-    for (i, (filter, (icon, icon_color), count)) in items.into_iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw(" ".repeat(FILTER_GROUP_GAP)));
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (filter, count) in state.filter_counts() {
+        let (icon, color) = match filter.status() {
+            None => (icons.all_icon(), theme.status_all),
+            Some(status) => (
+                icons.status_icon(&status),
+                theme.status_color(&status, false),
+            ),
+        };
+        let icon = format!("{icon}{}", " ".repeat(FILTER_ICON_COUNT_GAP));
+        let count_text = count.to_string();
+        let gap = if spans.is_empty() {
+            0
+        } else {
+            FILTER_GROUP_GAP
+        };
+        let width = gap + display_width(&icon) + count_text.len();
+        if used + width > max_width {
+            break;
         }
-
-        let is_selected = state.global.status_filter == filter;
-        let icon_style = if is_selected {
+        used += width;
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        let selected = state.global.status_filter == filter;
+        let style = if selected {
             Style::default()
-                .fg(icon_color)
+                .fg(color)
                 .bg(theme.selection_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.filter_inactive)
         };
-        spans.push(Span::styled(
-            format!("{icon}{}", " ".repeat(FILTER_ICON_COUNT_GAP)),
-            icon_style,
-        ));
-
-        let count_str = format!("{count}");
-        let count_style = if is_selected {
-            Style::default()
-                .fg(icon_color)
-                .bg(theme.selection_bg)
-                .add_modifier(Modifier::BOLD)
-        } else if count == 0 {
-            Style::default().fg(theme.filter_inactive)
+        let count_style = if selected || count == 0 {
+            style
         } else {
             Style::default().fg(theme.text_active)
         };
-        spans.push(Span::styled(count_str, count_style));
-    }
-
-    Line::from(spans)
-}
-
-fn clipped_filter_spans<'a>(line: Line<'a>, max_width: usize) -> (Vec<Span<'a>>, usize) {
-    let source = line.spans;
-    let mut spans = Vec::new();
-    let mut used = 0;
-    let mut index = 0;
-    while index + 1 < source.len() {
-        let separator_width = usize::from(index > 0) * FILTER_GROUP_GAP;
-        let item_width = display_width(source[index].content.as_ref())
-            + display_width(source[index + 1].content.as_ref());
-        if used + separator_width + item_width > max_width {
-            break;
-        }
-        if index > 0 {
-            spans.push(source[index - 1].clone());
-            used += separator_width;
-        }
-        spans.push(source[index].clone());
-        spans.push(source[index + 1].clone());
-        used += item_width;
-        index += 3;
+        spans.push(Span::styled(icon, style));
+        spans.push(Span::styled(count_text, count_style));
     }
     (spans, used)
 }
@@ -117,13 +75,12 @@ pub(super) fn render_header<'a>(
     let has_notices_info = crate::ui::notices::has_info(state);
     let notices_button_col = has_notices_info.then_some(0);
     let notices_width = crate::ui::notices::BUTTON_WIDTH;
-    let status_line = render_filter_bar(state);
 
     // Preserve the repo control at the right edge on narrow sidebars.
     // Three columns are the notice slot, one separates status from repo,
     // and two are reserved for the repo label's trailing space + arrow.
     let max_status_width = (width as usize).saturating_sub(notices_width + 4);
-    let (status_spans, shown_status_width) = clipped_filter_spans(status_line, max_status_width);
+    let (status_spans, shown_status_width) = filter_spans(state, max_status_width);
     let max_repo_label_width = (width as usize)
         .saturating_sub(notices_width + shown_status_width + 3)
         .max(1);
@@ -163,7 +120,13 @@ use crate::group::PaneGitInfo;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::StatusFilter;
+    use crate::tmux::PaneStatus;
     use ratatui::style::Modifier;
+
+    fn render_filter_bar(state: &AppState) -> Line<'static> {
+        Line::from(filter_spans(state, usize::MAX).0)
+    }
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans
@@ -304,50 +267,15 @@ mod tests {
     #[test]
     fn render_filter_bar_uses_selected_and_inactive_icon_colors() {
         let pane1 = crate::tmux::PaneInfo {
-            pane_id: "%2".into(),
             pane_active: true,
-            status: PaneStatus::Running,
-            attention: false,
-            agent: crate::tmux::AgentType::Claude,
             path: String::new(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: crate::tmux::PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: crate::tmux::WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane("%2")
         };
         let pane2 = crate::tmux::PaneInfo {
-            pane_id: "%3".into(),
-            pane_active: false,
             status: PaneStatus::Idle,
-            attention: false,
             agent: crate::tmux::AgentType::Codex,
             path: String::new(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: crate::tmux::PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: crate::tmux::WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane("%3")
         };
         let mut state = make_state_with_groups(vec![crate::group::RepoGroup {
             name: "project".into(),

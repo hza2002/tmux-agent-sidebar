@@ -4,7 +4,7 @@ use crate::tool_name::CanonicalTool;
 use serde_json::Value;
 
 use super::{
-    HookRegistration, alias_keys, canonical_tool_name, json_str, json_value_or_null, optional_str,
+    HookRegistration, alias_keys, canonical_tool_name, hook, json_str, optional_str,
     tool_input_value,
 };
 
@@ -62,71 +62,19 @@ impl KimiAdapter {
             matcher: Some("startup|resume"),
             kind: AgentEventKind::SessionStart,
         },
-        HookRegistration {
-            trigger: "SessionEnd",
-            matcher: None,
-            kind: AgentEventKind::SessionEnd,
-        },
-        HookRegistration {
-            trigger: "UserPromptSubmit",
-            matcher: None,
-            kind: AgentEventKind::UserPromptSubmit,
-        },
-        HookRegistration {
-            trigger: "Stop",
-            matcher: None,
-            kind: AgentEventKind::Stop,
-        },
-        HookRegistration {
-            trigger: "Interrupt",
-            matcher: None,
-            kind: AgentEventKind::Interrupt,
-        },
-        HookRegistration {
-            trigger: "StopFailure",
-            matcher: None,
-            kind: AgentEventKind::StopFailure,
-        },
-        HookRegistration {
-            trigger: "PostToolUse",
-            matcher: None,
-            kind: AgentEventKind::ActivityLog,
-        },
-        HookRegistration {
-            trigger: "PostToolUseFailure",
-            matcher: None,
-            kind: AgentEventKind::ToolFailure,
-        },
-        HookRegistration {
-            trigger: "Notification",
-            matcher: None,
-            kind: AgentEventKind::Notification,
-        },
-        HookRegistration {
-            trigger: "SubagentStart",
-            matcher: None,
-            kind: AgentEventKind::SubagentStart,
-        },
-        HookRegistration {
-            trigger: "SubagentStop",
-            matcher: None,
-            kind: AgentEventKind::SubagentStop,
-        },
-        HookRegistration {
-            trigger: "PermissionRequest",
-            matcher: None,
-            kind: AgentEventKind::PermissionRequest,
-        },
-        HookRegistration {
-            trigger: "PermissionResult",
-            matcher: None,
-            kind: AgentEventKind::PermissionResult,
-        },
-        HookRegistration {
-            trigger: "TaskStarted",
-            matcher: None,
-            kind: AgentEventKind::TaskCreated,
-        },
+        hook("SessionEnd", AgentEventKind::SessionEnd),
+        hook("UserPromptSubmit", AgentEventKind::UserPromptSubmit),
+        hook("Stop", AgentEventKind::Stop),
+        hook("Interrupt", AgentEventKind::Interrupt),
+        hook("StopFailure", AgentEventKind::StopFailure),
+        hook("PostToolUse", AgentEventKind::ActivityLog),
+        hook("PostToolUseFailure", AgentEventKind::ToolFailure),
+        hook("Notification", AgentEventKind::Notification),
+        hook("SubagentStart", AgentEventKind::SubagentStart),
+        hook("SubagentStop", AgentEventKind::SubagentStop),
+        hook("PermissionRequest", AgentEventKind::PermissionRequest),
+        hook("PermissionResult", AgentEventKind::PermissionResult),
+        hook("TaskStarted", AgentEventKind::TaskCreated),
     ];
 }
 
@@ -215,25 +163,7 @@ impl EventAdapter for KimiAdapter {
                 agent_id: None,
                 session_id: optional_str(input, "session_id"),
             }),
-            "activity-log" => {
-                let raw_name = json_str(input, "tool_name");
-                if raw_name.is_empty() {
-                    return None;
-                }
-                let tool_name = canonical_tool_name(TOOL_ALIASES, raw_name);
-                let tool_input = alias_keys(
-                    tool_input_value(input, "tool_input"),
-                    tool_arg_aliases(&tool_name),
-                );
-                Some(AgentEvent::ActivityLog {
-                    agent_id: None,
-                    tool_name,
-                    tool_input,
-                    tool_response: json_value_or_null(input, "tool_response"),
-                    session_id: optional_str(input, "session_id"),
-                    turn_id: optional_str(input, "turn_id"),
-                })
-            }
+            "activity-log" => super::activity_log(input, TOOL_ALIASES, tool_arg_aliases),
             "tool-failure" => {
                 let raw_name = json_str(input, "tool_name");
                 if raw_name.is_empty() {

@@ -39,7 +39,7 @@ use crate::state::{AppState, UsageAction, UsageClickTarget};
 use crate::ui::text::{display_width, truncate_to_width};
 #[cfg(test)]
 use crate::usage::Window;
-use crate::usage::{UsageRow, format_tokens};
+use crate::usage::{IntervalStop, UsageRow, format_tokens};
 
 /// Leading space keeps the quota block visually aligned with the agent rows
 /// (which start with the `┃` marker column).
@@ -218,34 +218,28 @@ pub struct QuotaSpan {
 }
 
 impl QuotaSpan {
-    fn label(text: impl Into<String>) -> Self {
+    fn new(text: impl Into<String>, kind: QuotaSpanKind) -> Self {
         Self {
             text: text.into(),
-            kind: QuotaSpanKind::Label,
+            kind,
         }
+    }
+
+    fn label(text: impl Into<String>) -> Self {
+        Self::new(text, QuotaSpanKind::Label)
     }
 
     fn name(subscription: Subscription) -> Self {
-        Self {
-            text: format!("{:<NAME_WIDTH$}", subscription.label()),
-            kind: QuotaSpanKind::Name(subscription),
-        }
-    }
-
-    fn countdown(text: String) -> Self {
-        Self {
-            text,
-            kind: QuotaSpanKind::Countdown,
-        }
+        Self::new(
+            format!("{:<NAME_WIDTH$}", subscription.label()),
+            QuotaSpanKind::Name(subscription),
+        )
     }
 
     /// Placeholder occupying `width` cells, so a pending row lines up with the
     /// rows that replace it.
     fn pending(width: usize) -> Self {
-        Self {
-            text: format!("{PENDING_VALUE:>width$}"),
-            kind: QuotaSpanKind::Pending,
-        }
+        Self::new(format!("{PENDING_VALUE:>width$}"), QuotaSpanKind::Pending)
     }
 }
 
@@ -277,14 +271,11 @@ pub(crate) enum QuotaLevel {
 }
 
 fn percent_span(remaining_percent: u8) -> QuotaSpan {
-    let digits = remaining_percent.to_string();
-    QuotaSpan {
-        text: format!(
-            "{}{digits}%",
-            " ".repeat(PERCENT_WIDTH.saturating_sub(digits.len() + 1))
-        ),
-        kind: QuotaSpanKind::Percent(remaining_percent),
-    }
+    let width = PERCENT_WIDTH - 1;
+    QuotaSpan::new(
+        format!("{remaining_percent:>width$}%"),
+        QuotaSpanKind::Percent(remaining_percent),
+    )
 }
 
 /// One row per subscription before the first result arrives, so the block has
@@ -320,7 +311,10 @@ fn placeholder_row(
         }
     }
     if let Some(marker) = marker {
-        spans.push(QuotaSpan::countdown(format!(" ·{marker}")));
+        spans.push(QuotaSpan::new(
+            format!(" ·{marker}"),
+            QuotaSpanKind::Countdown,
+        ));
     }
     QuotaLine {
         spans,
@@ -371,10 +365,7 @@ fn subscription_row(
                 countdown
             };
             spans.push(QuotaSpan::label(" "));
-            spans.push(QuotaSpan {
-                text,
-                kind: QuotaSpanKind::ResetCountdown,
-            });
+            spans.push(QuotaSpan::new(text, QuotaSpanKind::ResetCountdown));
         }
     }
     if let Some(age) = quota.age_marker() {
@@ -383,7 +374,10 @@ fn subscription_row(
         // old. A snapshot that predates kind tracking renders the generic
         // `错误`.
         let kind = quota.last_error_kind.unwrap_or(FetchKind::Other);
-        spans.push(QuotaSpan::countdown(format!(" ·{age} {}", kind.label())));
+        spans.push(QuotaSpan::new(
+            format!(" ·{age} {}", kind.label()),
+            QuotaSpanKind::Countdown,
+        ));
     }
     QuotaLine {
         spans,
@@ -391,87 +385,83 @@ fn subscription_row(
     }
 }
 
+/// Usage rows share the same amount, token and cache columns even before
+/// their first snapshot. Pending fields never expose daily toggles.
+fn pending_usage(amount: &str) -> [QuotaSpan; 3] {
+    [
+        QuotaSpan::new(amount, QuotaSpanKind::UsagePendingAmount),
+        QuotaSpan::new(PENDING_VALUE, QuotaSpanKind::UsagePendingTokens),
+        QuotaSpan::new(cache_field(PENDING_VALUE), QuotaSpanKind::UsagePendingCache),
+    ]
+}
+
+fn usage_spans(
+    name: QuotaSpan,
+    values: [QuotaSpan; 3],
+    tail: QuotaSpan,
+    warning: bool,
+) -> Vec<QuotaSpan> {
+    let mut spans = Vec::with_capacity(11);
+    spans.push(QuotaSpan::label(" ".repeat(INDENT as usize)));
+    spans.push(name);
+    for value in values {
+        spans.push(QuotaSpan::label(" "));
+        spans.push(value);
+    }
+    if warning {
+        spans.push(QuotaSpan::new(" !", QuotaSpanKind::UsageWarning));
+    }
+    spans.push(QuotaSpan::label(" "));
+    spans.push(tail);
+    spans
+}
+
 /// ` ds当天 ¥1.91 14.1M 97% 高峰`.
 ///
 /// The price period is row metadata, independent of the selected window.
 fn usage_line(state: &AppState) -> QuotaLine {
     let usage = &state.usage;
-    let mut spans = vec![
-        QuotaSpan::label(" ".repeat(INDENT as usize)),
-        QuotaSpan {
-            text: usage.selected.name().into(),
-            kind: QuotaSpanKind::UsageName,
-        },
-        QuotaSpan::label(" "),
-    ];
-    match &usage.snapshot {
-        Some(spend) => {
-            let amount = usage_amount(state, UsageRow::DeepSeek).unwrap();
-            spans.push(QuotaSpan {
-                text: amount,
-                kind: QuotaSpanKind::UsageCost {
-                    cents: (spend.cost_cny * 100.0).round().max(0.0) as u64,
-                    unpriced: spend.unpriced,
-                },
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(QuotaSpan {
-                text: if spend.incomplete_tokens && spend.total_tokens() == 0 {
-                    "--".into()
-                } else {
-                    let mut text = usage_tokens(state, UsageRow::DeepSeek, spend.total_tokens());
-                    if spend.incomplete_tokens {
-                        text.push('?');
-                    }
-                    text
-                },
-                kind: QuotaSpanKind::UsageTokens,
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(QuotaSpan {
-                text: if spend.incomplete_cache {
-                    cache_field("--")
-                } else {
-                    cache_ratio(crate::usage::Tokens {
-                        uncached: spend.tokens.uncached.saturating_add(spend.additional_input),
-                        ..spend.tokens
-                    })
-                },
-                kind: QuotaSpanKind::UsageCache,
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(peak_span(state));
-        }
-        None => {
-            spans.push(QuotaSpan {
-                text: "¥--".into(),
-                kind: QuotaSpanKind::UsagePendingAmount,
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(QuotaSpan {
-                text: "--".into(),
-                kind: QuotaSpanKind::UsagePendingTokens,
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(QuotaSpan {
-                text: cache_field("--"),
-                kind: QuotaSpanKind::UsagePendingCache,
-            });
-            spans.push(QuotaSpan::label(" "));
-            spans.push(peak_span(state));
-        }
-    }
-    QuotaLine {
-        spans,
-        stale: false,
-    }
-}
-
-fn peak_span(state: &AppState) -> QuotaSpan {
+    let values = if let Some(spend) = &usage.snapshot {
+        let amount = usage_amount(state, UsageRow::DeepSeek).unwrap();
+        let cost = QuotaSpanKind::UsageCost {
+            cents: (spend.cost_cny * 100.0).round().max(0.0) as u64,
+            unpriced: spend.unpriced,
+        };
+        let total = spend.total_tokens();
+        let tokens = if spend.incomplete_tokens && total == 0 {
+            PENDING_VALUE.into()
+        } else {
+            let mut text = usage_tokens(state, UsageRow::DeepSeek, total);
+            if spend.incomplete_tokens {
+                text.push('?');
+            }
+            text
+        };
+        let cache = if spend.incomplete_cache {
+            cache_field(PENDING_VALUE)
+        } else {
+            cache_ratio(crate::usage::Tokens {
+                uncached: spend.tokens.uncached.saturating_add(spend.additional_input),
+                ..spend.tokens
+            })
+        };
+        [
+            QuotaSpan::new(amount, cost),
+            QuotaSpan::new(tokens, QuotaSpanKind::UsageTokens),
+            QuotaSpan::new(cache, QuotaSpanKind::UsageCache),
+        ]
+    } else {
+        pending_usage("¥--")
+    };
+    let name = QuotaSpan::new(usage.selected.name(), QuotaSpanKind::UsageName);
     let peak = crate::usage::is_peak(state.now as i64);
-    QuotaSpan {
-        text: if peak { "高峰" } else { "低谷" }.into(),
-        kind: QuotaSpanKind::UsagePeriod { peak },
+    let period = QuotaSpan::new(
+        if peak { "高峰" } else { "低谷" },
+        QuotaSpanKind::UsagePeriod { peak },
+    );
+    QuotaLine {
+        spans: usage_spans(name, values, period, false),
+        stale: false,
     }
 }
 
@@ -480,7 +470,7 @@ fn peak_span(state: &AppState) -> QuotaSpan {
 fn cache_ratio(tokens: crate::usage::Tokens) -> String {
     let input = tokens.uncached.saturating_add(tokens.cached);
     if input == 0 {
-        return cache_field("--");
+        return cache_field(PENDING_VALUE);
     }
     let percent = ((tokens.cached as f64 / input as f64) * 100.0).round() as u64;
     cache_field(&format!("{percent}%"))
@@ -513,137 +503,100 @@ fn codex_utilization_color(state: &AppState, cents: u64, days: i64) -> ratatui::
     }
 }
 
+fn usage_header(state: &AppState) -> Vec<QuotaSpan> {
+    let usage = &state.usage;
+    let marker = if usage.history.notice.is_some() {
+        " !"
+    } else if usage.history.importing {
+        " 导入中"
+    } else {
+        ""
+    };
+    let (label, kind) = match usage.interval_stop() {
+        IntervalStop::Cycle => ("本期", QuotaSpanKind::UsageWindowCycle),
+        IntervalStop::Rolling(window) => (window.label(), QuotaSpanKind::UsageWindow(window)),
+        IntervalStop::Custom => ("混选", QuotaSpanKind::UsageWindowMixed),
+    };
+    let mut spans = vec![
+        QuotaSpan::new(
+            format!(" {USAGE_TITLE}{marker}"),
+            QuotaSpanKind::UsageHeader,
+        ),
+        QuotaSpan::new(" ", QuotaSpanKind::UsageLeader),
+        QuotaSpan::new(T_ICON, kind),
+        QuotaSpan::new(label, kind),
+    ];
+    // The header and keyboard action control all scopes, including a
+    // scope temporarily hidden by height pressure.
+    let rows = [
+        UsageRow::DeepSeek,
+        UsageRow::CodexAccount,
+        UsageRow::CodexAll,
+    ];
+    if rows
+        .iter()
+        .any(|&row| usage.can_toggle_tokens(row, state.now))
+    {
+        let kind = if rows.iter().any(|&row| usage.show_daily(row, state.now)) {
+            QuotaSpanKind::UsageDailyActive
+        } else {
+            QuotaSpanKind::UsageDailyHint
+        };
+        spans.push(QuotaSpan::label(" "));
+        spans.push(QuotaSpan::new(format!("{A_ICON}日均"), kind));
+    }
+    spans
+}
+
 /// Lines for the current quota state at the requested collapse level.
 /// Empty when there is nothing to render.
 pub fn lines(state: &AppState, level: QuotaLevel) -> Vec<QuotaLine> {
     if level == QuotaLevel::Hidden {
         return Vec::new();
     }
-    let rendered = state.quota.rendered();
+    let subscriptions = state.quota.subscription_count();
     let show_usage =
         state.usage.received && !matches!(level, QuotaLevel::QuotaOnly | QuotaLevel::QuotaCompact);
     let has_failure_rows = state.quota.failure_count() > 0;
-    if rendered.is_empty() && !has_failure_rows && !state.quota.is_pending() && !show_usage {
+    if subscriptions == 0 && !has_failure_rows && !state.quota.is_pending() && !show_usage {
         return Vec::new();
     }
     let with_countdown = matches!(
         level,
         QuotaLevel::Full | QuotaLevel::Cycle | QuotaLevel::QuotaOnly
     );
-    let mut lines = Vec::with_capacity(rendered.len() + 1);
+    let mut lines = Vec::with_capacity(subscriptions + 1);
     if with_countdown && (state.quota.expected_count() > 0 || show_usage) {
-        let history_marker = if state.usage.history.notice.is_some() {
-            " !"
-        } else if state.usage.history.importing {
-            " 导入中"
+        let spans = if show_usage {
+            usage_header(state)
         } else {
-            ""
+            vec![QuotaSpan::new(format!(" {TITLE}"), QuotaSpanKind::Header)]
         };
-        let mut spans = vec![QuotaSpan {
-            text: if show_usage {
-                format!(" {USAGE_TITLE}{history_marker}")
-            } else {
-                format!(" {TITLE}")
-            },
-            kind: if show_usage {
-                QuotaSpanKind::UsageHeader
-            } else {
-                QuotaSpanKind::Header
-            },
-        }];
-        if show_usage {
-            // The header and keyboard action control all scopes, including a
-            // scope temporarily hidden by height pressure.
-            let daily_available = state.usage.can_toggle_tokens(UsageRow::DeepSeek, state.now)
-                || state
-                    .usage
-                    .can_toggle_tokens(UsageRow::CodexAccount, state.now)
-                || state.usage.can_toggle_tokens(UsageRow::CodexAll, state.now);
-            let daily_visible = state.usage.show_daily(UsageRow::DeepSeek, state.now)
-                || state.usage.show_daily(UsageRow::CodexAccount, state.now)
-                || state.usage.show_daily(UsageRow::CodexAll, state.now);
-            spans.push(QuotaSpan {
-                text: " ".into(),
-                kind: QuotaSpanKind::UsageLeader,
-            });
-            match state.usage.interval_stop() {
-                crate::usage::IntervalStop::Cycle => {
-                    spans.push(QuotaSpan {
-                        text: T_ICON.into(),
-                        kind: QuotaSpanKind::UsageWindowCycle,
-                    });
-                    spans.push(QuotaSpan {
-                        text: "本期".into(),
-                        kind: QuotaSpanKind::UsageWindowCycle,
-                    });
-                }
-                crate::usage::IntervalStop::Rolling(window) => {
-                    spans.push(QuotaSpan {
-                        text: T_ICON.into(),
-                        kind: QuotaSpanKind::UsageWindow(window),
-                    });
-                    spans.push(QuotaSpan {
-                        text: window.label().into(),
-                        kind: QuotaSpanKind::UsageWindow(window),
-                    });
-                }
-                crate::usage::IntervalStop::Custom => {
-                    spans.push(QuotaSpan {
-                        text: T_ICON.into(),
-                        kind: QuotaSpanKind::UsageWindowMixed,
-                    });
-                    spans.push(QuotaSpan {
-                        text: "混选".into(),
-                        kind: QuotaSpanKind::UsageWindowMixed,
-                    });
-                }
-            }
-            if daily_available {
-                spans.push(QuotaSpan::label(" "));
-                spans.push(QuotaSpan {
-                    text: format!("{A_ICON}日均"),
-                    kind: if daily_visible {
-                        QuotaSpanKind::UsageDailyActive
-                    } else {
-                        QuotaSpanKind::UsageDailyHint
-                    },
-                });
-            }
-        }
         lines.push(QuotaLine {
             spans,
             stale: false,
         });
     }
-    if rendered.is_empty() && state.quota.is_pending() {
-        // No snapshot yet: reserve the rows with placeholders so the block has
-        // its final shape from the first frame instead of appearing seconds
-        // later, once the first fetch comes back.
-        lines.extend(
-            [Subscription::Codex, Subscription::Kimi]
-                .into_iter()
-                .filter(|&subscription| state.quota.enabled(subscription))
-                .map(|subscription| placeholder_row(subscription, with_countdown, None)),
-        );
-    } else {
-        for subscription in [Subscription::Codex, Subscription::Kimi] {
-            if let Some(quota) = state.quota.get(subscription) {
-                lines.push(subscription_row(
-                    subscription,
-                    quota,
-                    state.now,
-                    with_countdown,
-                ));
-            } else if let Some(failure) = state.quota.failure(subscription) {
-                // A subscription whose first fetch failed must not vanish:
-                // it gets a dimmed placeholder with the failure's age and
-                // kind, at both the full and the compact level.
-                lines.push(placeholder_row(
-                    subscription,
-                    with_countdown,
-                    Some(failure.marker()),
-                ));
+    for subscription in [Subscription::Codex, Subscription::Kimi] {
+        if subscriptions == 0 && state.quota.is_pending() {
+            // Reserve all enabled rows until the first fetch comes back.
+            if state.quota.enabled(subscription) {
+                lines.push(placeholder_row(subscription, with_countdown, None));
             }
+        } else if let Some(quota) = state.quota.get(subscription) {
+            lines.push(subscription_row(
+                subscription,
+                quota,
+                state.now,
+                with_countdown,
+            ));
+        } else if let Some(failure) = state.quota.failure(subscription) {
+            // Keep first-fetch failures visible even at the compact level.
+            lines.push(placeholder_row(
+                subscription,
+                with_countdown,
+                Some(failure.marker()),
+            ));
         }
     }
     if show_usage {
@@ -795,42 +748,35 @@ fn build_usage_row(
     name_width: usize,
     mode: UsageRowMode,
 ) -> Option<QuotaLine> {
-    let name = row.spans[fields.name].text.trim();
-    let name = if mode.short { short_name(name) } else { name };
-    let name_pad = name_width.max(display_width(name));
+    let name = &row.spans[fields.name];
+    let text = name.text.trim();
+    let text = if mode.short { short_name(text) } else { text };
+    let right_aligned = |index: usize, width| {
+        let field = &row.spans[index];
+        QuotaSpan::new(pad_left(field.text.trim(), width), field.kind)
+    };
     let mut spans = vec![
         QuotaSpan::label(" "),
-        QuotaSpan {
-            text: pad_right(name, name_pad),
-            kind: row.spans[fields.name].kind,
-        },
+        QuotaSpan::new(pad_right(text, name_width), name.kind),
         QuotaSpan::label(" "),
-        QuotaSpan {
-            text: pad_left(row.spans[fields.amount].text.trim(), amount_width),
-            kind: row.spans[fields.amount].kind,
-        },
+        right_aligned(fields.amount, amount_width),
         QuotaSpan::label(" "),
-        QuotaSpan {
-            text: pad_left(row.spans[fields.token].text.trim(), USAGE_TOKEN_WIDTH),
-            kind: row.spans[fields.token].kind,
-        },
+        right_aligned(fields.token, USAGE_TOKEN_WIDTH),
     ];
     if mode.cache {
+        let cache = &row.spans[fields.cache];
         spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: pad_right(row.spans[fields.cache].text.trim_end(), USAGE_CACHE_WIDTH),
-            kind: row.spans[fields.cache].kind,
-        });
+        spans.push(QuotaSpan::new(
+            pad_right(cache.text.trim_end(), USAGE_CACHE_WIDTH),
+            cache.kind,
+        ));
     }
     if mode.warning
         && fields
             .warning
             .is_some_and(|index| !row.spans[index].text.trim().is_empty())
     {
-        spans.push(QuotaSpan {
-            text: " !".into(),
-            kind: QuotaSpanKind::UsageWarning,
-        });
+        spans.push(QuotaSpan::new(" !", QuotaSpanKind::UsageWarning));
     }
     let used: usize = spans.iter().map(|span| display_width(&span.text)).sum();
     let gap = width.checked_sub(used + USAGE_TAIL_WIDTH)?;
@@ -838,10 +784,7 @@ fn build_usage_row(
         return None;
     }
     spans.push(QuotaSpan::label(" ".repeat(gap)));
-    spans.push(QuotaSpan {
-        text: pad_left(row.spans[fields.tail].text.trim(), USAGE_TAIL_WIDTH),
-        kind: row.spans[fields.tail].kind,
-    });
+    spans.push(right_aligned(fields.tail, USAGE_TAIL_WIDTH));
     Some(QuotaLine {
         spans,
         stale: row.stale,
@@ -880,23 +823,26 @@ fn usage_leader(width: usize) -> String {
 }
 
 fn layout_usage_rows(rows: &mut [QuotaLine], width: usize) {
-    let mut amount_width = 0;
-    for row in rows.iter_mut() {
+    let mut usage = Vec::new();
+    let mut amount_width = 4;
+    let mut short_width = 4;
+    for (index, row) in rows.iter_mut().enumerate() {
         let Some(fields) = usage_fields(row) else {
             continue;
         };
-        for index in [
+        for field in [
             fields.name,
             fields.amount,
             fields.token,
             fields.cache,
             fields.tail,
         ] {
-            row.spans[index].text = row.spans[index].text.trim().to_string();
+            row.spans[field].text = row.spans[field].text.trim().to_string();
         }
         amount_width = amount_width.max(display_width(&row.spans[fields.amount].text));
+        short_width = short_width.max(display_width(short_name(&row.spans[fields.name].text)));
+        usage.push((index, fields));
     }
-    let amount_width = amount_width.max(4);
     // The Usage header already marks incomplete history. Keep the cache column
     // and drop the duplicate row-level warning before giving up either.
     for stage in 0..4 {
@@ -906,35 +852,23 @@ fn layout_usage_rows(rows: &mut [QuotaLine], width: usize) {
             short: stage >= 2,
         };
         let name_width = if mode.short {
-            rows.iter()
-                .filter_map(|row| {
-                    usage_fields(row)
-                        .map(|fields| display_width(short_name(row.spans[fields.name].text.trim())))
-                })
-                .max()
-                .unwrap_or(USAGE_NAME_WIDTH)
-                .max(4)
+            short_width
         } else {
             USAGE_NAME_WIDTH
         };
-        let mut candidate = Vec::with_capacity(rows.len());
-        let mut fits = true;
-        for row in rows.iter() {
-            match usage_fields(row) {
-                Some(fields) => {
-                    match build_usage_row(row, &fields, width, amount_width, name_width, mode) {
-                        Some(built) => candidate.push(built),
-                        None => {
-                            fits = false;
-                            break;
-                        }
-                    }
-                }
-                None => candidate.push(row.clone()),
+        // Apply one layout to all usage rows only if every row fits.
+        let candidate: Option<Vec<_>> = usage
+            .iter()
+            .map(|(index, fields)| {
+                let row =
+                    build_usage_row(&rows[*index], fields, width, amount_width, name_width, mode)?;
+                Some((*index, row))
+            })
+            .collect();
+        if let Some(candidate) = candidate {
+            for (index, row) in candidate {
+                rows[index] = row;
             }
-        }
-        if fits {
-            rows.clone_from_slice(&candidate);
             return;
         }
     }
@@ -1005,68 +939,29 @@ fn codex_line(state: &AppState, row: UsageRow) -> QuotaLine {
         ),
         UsageRow::DeepSeek => unreachable!("DeepSeek has its own row"),
     };
-    let mut spans = vec![
-        QuotaSpan::label(" "),
-        QuotaSpan {
-            text: format!("cx{window_label}"),
-            kind: name_kind,
-        },
-        QuotaSpan::label(" "),
-    ];
-    if let Some(s) = state.usage.summary(row, state.now) {
-        spans.push(QuotaSpan {
-            text: usage_amount(state, row).unwrap(),
-            kind: QuotaSpanKind::CodexEstimate {
-                cents: ((s.total.cost + 5_000_000_000) / 10_000_000_000).min(u64::MAX as u128)
-                    as u64,
-                days: (s.end.saturating_sub(s.start).max(1) + 86_399) / 86_400,
-                unpriced: s.total.unpriced > 0,
-            },
-        });
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: usage_tokens(state, row, s.total.tokens.total()),
-            kind: QuotaSpanKind::UsageTokens,
-        });
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: cache_ratio(s.total.tokens),
-            kind: QuotaSpanKind::UsageCache,
-        });
-        if snapshot.is_some_and(|s| s.incomplete) {
-            spans.push(QuotaSpan {
-                text: " !".into(),
-                kind: QuotaSpanKind::UsageWarning,
-            });
-        }
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: scope.into(),
-            kind: QuotaSpanKind::UsageScope,
-        });
+    let summary = state.usage.summary(row, state.now);
+    let values = if let Some(s) = summary {
+        let estimate = QuotaSpanKind::CodexEstimate {
+            cents: ((s.total.cost + 5_000_000_000) / 10_000_000_000).min(u64::MAX as u128) as u64,
+            days: (s.end.saturating_sub(s.start).max(1) + 86_399) / 86_400,
+            unpriced: s.total.unpriced > 0,
+        };
+        [
+            QuotaSpan::new(usage_amount(state, row).unwrap(), estimate),
+            QuotaSpan::new(
+                usage_tokens(state, row, s.total.tokens.total()),
+                QuotaSpanKind::UsageTokens,
+            ),
+            QuotaSpan::new(cache_ratio(s.total.tokens), QuotaSpanKind::UsageCache),
+        ]
     } else {
-        spans.push(QuotaSpan {
-            text: "待刷新".into(),
-            kind: QuotaSpanKind::UsagePendingAmount,
-        });
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: "--".into(),
-            kind: QuotaSpanKind::UsagePendingTokens,
-        });
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: cache_field("--"),
-            kind: QuotaSpanKind::UsagePendingCache,
-        });
-        spans.push(QuotaSpan::label(" "));
-        spans.push(QuotaSpan {
-            text: scope.into(),
-            kind: QuotaSpanKind::UsageScope,
-        });
-    }
+        pending_usage("待刷新")
+    };
+    let name = QuotaSpan::new(format!("cx{window_label}"), name_kind);
+    let tail = QuotaSpan::new(scope, QuotaSpanKind::UsageScope);
+    let warning = summary.is_some() && snapshot.is_some_and(|s| s.incomplete);
     QuotaLine {
-        spans,
+        spans: usage_spans(name, values, tail, warning),
         stale: snapshot.is_some_and(|s| state.now.saturating_sub(s.observed_at as u64) > 90),
     }
 }

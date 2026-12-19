@@ -7,16 +7,14 @@ use tmux_agent_sidebar::group::{PaneGitInfo, RepoGroup};
 use tmux_agent_sidebar::state::{
     AppState, BottomTab, Focus, GlobalState, PopupState, RepoFilter, RowTarget, StatusFilter,
 };
-use tmux_agent_sidebar::tmux::{
-    self, AgentType, PaneInfo, PaneStatus, SessionInfo, WindowInfo, WorktreeMetadata,
-};
+use tmux_agent_sidebar::tmux::{self, AgentType, PaneInfo, PaneStatus};
 use tmux_agent_sidebar::worktree;
 
 // ─── State Transition Tests ────────────────────────────────────────
 
 #[test]
 fn test_move_pane_selection_bounds() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.layout.pane_row_targets = vec![
         RowTarget::Pane {
             pane_id: "%1".into(),
@@ -38,30 +36,18 @@ fn test_move_pane_selection_bounds() {
 
 #[test]
 fn test_move_pane_selection_empty() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.move_pane_selection(1);
     assert_eq!(state.global.selected_pane_row, 0);
 }
 
 #[test]
 fn test_scroll_activity_bounds() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:00".into(),
-            tool: "Read".into(),
-            label: "a".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:01".into(),
-            tool: "Edit".into(),
-            label: "b".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:02".into(),
-            tool: "Bash".into(),
-            label: "c".into(),
-        },
+        make_activity("10:00", "Read", "a"),
+        make_activity("10:01", "Edit", "b"),
+        make_activity("10:02", "Bash", "c"),
     ];
     state.activity.scroll.total_lines = 6;
     state.activity.scroll.visible_height = 4;
@@ -78,18 +64,7 @@ fn test_scroll_activity_bounds() {
 #[test]
 fn test_line_to_row_single_agent() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     let output = render_to_string(&mut state, 28, 10);
     insta::assert_snapshot!(output, @"
        1   0   0   0    — ▾
@@ -105,65 +80,14 @@ fn test_line_to_row_single_agent() {
 
 #[test]
 fn test_line_to_row_two_agents() {
-    let pane1 = PaneInfo {
-        pane_id: "%1".into(),
-        pane_active: true,
-        status: PaneStatus::Running,
-        attention: false,
-        agent: AgentType::Claude,
-        path: "/home/user/project".into(),
-        current_command: String::new(),
-        prompt: String::new(),
-        prompt_is_response: false,
-        started_at: None,
-        status_changed_at: None,
-        wait_reason: String::new(),
-        permission_mode: tmux_agent_sidebar::tmux::PermissionMode::Default,
-        subagents: vec![],
-        pane_pid: None,
-        worktree: WorktreeMetadata::default(),
-        session_id: None,
-        session_name: String::new(),
-        sidebar_spawned: false,
-        bg_shell_cmd: None,
-        background_tasks: vec![],
-    };
+    let pane1 = make_pane(AgentType::Claude, PaneStatus::Running);
     let pane2 = PaneInfo {
         pane_id: "%2".into(),
         pane_active: false,
-        status: PaneStatus::Idle,
-        attention: false,
-        agent: AgentType::Codex,
-        path: "/home/user/project".into(),
-        current_command: String::new(),
-        prompt: String::new(),
-        prompt_is_response: false,
-        started_at: None,
-        status_changed_at: None,
-        wait_reason: String::new(),
-        permission_mode: tmux_agent_sidebar::tmux::PermissionMode::Default,
-        subagents: vec![],
-        pane_pid: None,
-        worktree: WorktreeMetadata::default(),
-        session_id: None,
-        session_name: String::new(),
-        sidebar_spawned: false,
-        bg_shell_cmd: None,
-        background_tasks: vec![],
+        ..make_pane(AgentType::Codex, PaneStatus::Idle)
     };
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane1.clone(), pane2.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane1, pane2])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane1, pane2])]);
     let output = render_to_string(&mut state, 28, 10);
     insta::assert_snapshot!(output, @"
        2   1   0   0    — ▾
@@ -183,18 +107,7 @@ fn test_line_to_row_with_prompt() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
     pane.prompt = "hello".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     let output = render_to_string(&mut state, 28, 10);
     insta::assert_snapshot!(output, @"
        1   0   0   0    — ▾
@@ -212,16 +125,7 @@ fn test_line_to_row_with_prompt() {
 #[test]
 fn test_line_to_row_with_version_banner() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     state.version_notice = Some(tmux_agent_sidebar::version::UpdateNotice {
         local_version: "0.2.6".into(),
@@ -244,16 +148,7 @@ fn test_line_to_row_with_version_banner() {
 #[test]
 fn test_fixed_header_click_on_i_opens_notices_popup_even_without_missing_hooks() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     // make_state() seeds a missing hook group for general-purpose
     // tests; clear it here so the test actually exercises the
@@ -280,7 +175,7 @@ fn test_rebuild_row_targets_clamps_selection() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
     let mut p2 = pane.clone();
     p2.pane_id = "%2".into();
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.repo_groups = vec![RepoGroup {
         name: "project".into(),
         has_focus: true,
@@ -310,7 +205,7 @@ fn test_rebuild_row_targets_clamps_selection() {
 
 #[test]
 fn test_scroll_git_empty_is_noop() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.scrolls.git.offset = 0;
     state.bottom_tab = BottomTab::GitStatus;
     state.scroll_bottom(5);
@@ -324,14 +219,8 @@ fn test_scroll_git_empty_is_noop() {
 
 #[test]
 fn test_scroll_git_bounds() {
-    let mut state = make_state(vec![]);
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "file.rs".into(),
-        additions: 0,
-        deletions: 0,
-        path: String::new(),
-    }];
+    let mut state = make_state();
+    state.git.unstaged_files = vec![make_git_file('M', "file.rs", 0, 0)];
     state.scrolls.git.total_lines = 8;
     state.scrolls.git.visible_height = 3;
     state.scrolls.git.offset = 0;
@@ -354,7 +243,7 @@ fn test_scroll_git_bounds() {
 fn test_apply_git_data() {
     use tmux_agent_sidebar::git::{GitData, GitFileEntry};
 
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     let data = GitData {
         diff_stat: Some((10, 5)),
         branch: "feature/test".into(),
@@ -415,7 +304,7 @@ fn test_state_new_defaults() {
 
 #[test]
 fn test_move_pane_selection_return_value() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.layout.pane_row_targets = vec![
         RowTarget::Pane {
             pane_id: "%1".into(),
@@ -451,15 +340,9 @@ fn test_move_pane_selection_return_value() {
 
 #[test]
 fn test_scroll_bottom_dispatches_to_git() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.bottom_tab = BottomTab::GitStatus;
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "file.rs".into(),
-        additions: 0,
-        deletions: 0,
-        path: String::new(),
-    }];
+    state.git.unstaged_files = vec![make_git_file('M', "file.rs", 0, 0)];
     state.scrolls.git.total_lines = 10;
     state.scrolls.git.visible_height = 3;
     state.scrolls.git.offset = 0;
@@ -470,7 +353,7 @@ fn test_scroll_bottom_dispatches_to_git() {
 
 #[test]
 fn test_scroll_bottom_dispatches_to_activity() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.bottom_tab = BottomTab::Activity;
     state.activity.entries = (0..10)
         .map(|i| ActivityEntry {
@@ -493,7 +376,7 @@ fn test_scroll_bottom_dispatches_to_activity() {
 
 #[test]
 fn test_next_bottom_tab_full_cycle() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     assert_eq!(state.bottom_tab, BottomTab::Activity);
     state.next_bottom_tab();
     assert_eq!(state.bottom_tab, BottomTab::GitStatus);
@@ -505,7 +388,7 @@ fn test_next_bottom_tab_full_cycle() {
 
 #[test]
 fn test_scroll_activity_empty_is_noop() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.activity.scroll.offset = 0;
     state.activity.scroll.scroll(5);
     assert_eq!(
@@ -518,7 +401,7 @@ fn test_scroll_activity_empty_is_noop() {
 
 #[test]
 fn test_git_tab_active_after_tab_switch() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     assert_eq!(state.bottom_tab, BottomTab::Activity);
 
     state.next_bottom_tab();
@@ -544,7 +427,7 @@ fn test_filter_change_rebuilds_row_targets() {
         status: PaneStatus::Idle,
         ..make_pane(AgentType::Claude, PaneStatus::Idle)
     };
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![running_pane, idle_pane])];
 
     // All filter shows both
@@ -570,7 +453,7 @@ fn test_cursor_sync_clamped_by_rebuild() {
     use tmux_agent_sidebar::state::StatusFilter;
 
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
 
     // Simulates sync_global_state setting cursor beyond bounds
@@ -887,7 +770,7 @@ fn window_activation_syncs_all_fields() {
 // ─── Spawn / Remove Popup State ───────────────────────────────────
 
 fn spawn_state_with_repo() -> AppState {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.open_spawn_input_for_repo("myproj".into(), "/home/u/myproj".into(), None);
     state
 }
@@ -1048,7 +931,7 @@ fn close_spawn_input_resets_popup() {
 
 #[test]
 fn set_flash_and_take_flash_returns_then_clears_after_deadline() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.set_flash("hello");
     assert_eq!(state.take_flash().as_deref(), Some("hello"));
     // Flash is still valid because expiry is 4s in the future.
@@ -1095,7 +978,7 @@ fn open_remove_confirm_for_unknown_pane_sets_flash_and_keeps_popup_closed() {
     // Without a real tmux environment `display_message` returns an
     // empty string, so the "not spawned" branch should fire, set the
     // flash banner, and leave the popup state untouched.
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     assert!(state.flash.is_none());
     state.open_remove_confirm_for_pane("%nonexistent".into());
     assert!(matches!(state.popup, PopupState::None));
@@ -1115,7 +998,7 @@ fn handle_mouse_click_routes_spawn_remove_targets_to_open_remove_confirm() {
     // flashes "not spawned", which still proves the routing worked
     // (otherwise flash would stay None).
     use tmux_agent_sidebar::state::SpawnRemoveTarget;
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.layout.spawn_remove_targets = vec![SpawnRemoveTarget {
         rect: ratatui::layout::Rect::new(4, 5, 3, 1),
         pane_id: "%42".into(),

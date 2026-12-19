@@ -4,13 +4,13 @@ mod test_helpers;
 use test_helpers::*;
 use tmux_agent_sidebar::activity::ActivityEntry;
 use tmux_agent_sidebar::state::{BottomTab, Focus};
-use tmux_agent_sidebar::tmux::{AgentType, PaneStatus, SessionInfo, WindowInfo};
+use tmux_agent_sidebar::tmux::{AgentType, PaneStatus};
 
 // ─── Bottom Tab Tests ──────────────────────────────────────────────
 
 #[test]
 fn test_next_bottom_tab() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     assert_eq!(state.bottom_tab, BottomTab::Activity);
     state.next_bottom_tab();
     assert_eq!(state.bottom_tab, BottomTab::GitStatus);
@@ -20,40 +20,20 @@ fn test_next_bottom_tab() {
 
 #[test]
 fn test_scroll_bottom_dispatches() {
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
 
     // Set up activity scroll state
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:00".into(),
-            tool: "Read".into(),
-            label: "a".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:01".into(),
-            tool: "Edit".into(),
-            label: "b".into(),
-        },
+        make_activity("10:00", "Read", "a"),
+        make_activity("10:01", "Edit", "b"),
     ];
     state.activity.scroll.total_lines = 6;
     state.activity.scroll.visible_height = 4;
 
     // Set up git scroll state
     state.git.unstaged_files = vec![
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "file1.rs".into(),
-            additions: 0,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "file2.rs".into(),
-            additions: 0,
-            deletions: 0,
-            path: String::new(),
-        },
+        make_git_file('M', "file1.rs", 0, 0),
+        make_git_file('M', "file2.rs", 0, 0),
     ];
     state.git.untracked_files = vec!["file3.rs".into()];
     state.scrolls.git.total_lines = 3;
@@ -76,18 +56,7 @@ fn test_scroll_bottom_dispatches() {
 #[test]
 fn snapshot_git_status_tab_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -95,20 +64,8 @@ fn snapshot_git_status_tab_ui() {
     state.git.branch = "feature/sidebar".into();
     state.git.ahead_behind = Some((2, 1));
     state.git.unstaged_files = vec![
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "src/ui/panes.rs".into(),
-            additions: 30,
-            deletions: 10,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "src/state.rs".into(),
-            additions: 12,
-            deletions: 5,
-            path: String::new(),
-        },
+        make_git_file('M', "src/ui/panes.rs", 30, 10),
+        make_git_file('M', "src/state.rs", 12, 5),
     ];
     state.git.untracked_files = vec!["new_file.rs".into()];
     state.git.diff_stat = Some((42, 15));
@@ -134,18 +91,7 @@ fn snapshot_git_status_tab_ui() {
 #[test]
 fn snapshot_git_clean_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -166,27 +112,12 @@ fn snapshot_git_clean_ui() {
 #[test]
 fn snapshot_activity_tab_active_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Edit".into(),
-        label: "src/main.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "Edit", "src/main.rs")];
 
     let output = render_to_string(&mut state, 28, 24);
     insta::assert_snapshot!(output, @"
@@ -202,27 +133,12 @@ fn snapshot_activity_tab_active_ui() {
 #[test]
 fn activity_tab_leaves_one_blank_row_above_entries() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Edit".into(),
-        label: "src/main.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "Edit", "src/main.rs")];
 
     // The inline snapshot locks in the blank-row spacer: after the `╭ Activity │ Git ╮`
     // title row, the first row must be empty and the timestamp/tool row must appear
@@ -246,27 +162,12 @@ fn snapshot_activity_long_tool_keeps_one_space_gap() {
     // enough to truncate; MCP names are shortened first, so they no longer
     // exercise this path.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "PushNotification".into(),
-        label: "rust".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "PushNotification", "rust")];
 
     let output = render_to_string(&mut state, 28, 14);
     insta::assert_snapshot!(output, @"
@@ -283,27 +184,12 @@ fn snapshot_activity_mcp_tool_shows_only_its_tool_segment() {
     // it long, so the row keeps only the tool part: `mcp__context7__query-docs`
     // reads as `query-docs` instead of `mcp__contex…`.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "mcp__context7__query-docs".into(),
-        label: "rust".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "mcp__context7__query-docs", "rust")];
 
     let output = render_to_string(&mut state, 28, 14);
     insta::assert_snapshot!(output, @"
@@ -320,27 +206,16 @@ fn snapshot_activity_focused_block_unwraps_the_command() {
     // one row the unfocused block keeps: the timestamp/tool row stays, and the
     // command wraps across up to three rows below it.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Bash".into(),
-        label: r#"rg -n "setup guide" src/main.rs | head -20 && cargo test --all-targets"#.into(),
-    }];
+    state.activity.entries = vec![make_activity(
+        "10:32",
+        "Bash",
+        r#"rg -n "setup guide" src/main.rs | head -20 && cargo test --all-targets"#,
+    )];
 
     let output = render_to_string(&mut state, 34, 14);
     insta::assert_snapshot!(output, @r#"
@@ -359,27 +234,16 @@ fn snapshot_activity_cursor_row_wraps_without_the_keyboard() {
     // the cursor marks is what is being read, and reading the log does not wait
     // for the block to be focused.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::Panes;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Bash".into(),
-        label: r#"rg -n "setup guide" src/main.rs | head -20 && cargo test --all-targets"#.into(),
-    }];
+    state.activity.entries = vec![make_activity(
+        "10:32",
+        "Bash",
+        r#"rg -n "setup guide" src/main.rs | head -20 && cargo test --all-targets"#,
+    )];
 
     let output = render_to_string(&mut state, 34, 14);
     insta::assert_snapshot!(output, @r#"
@@ -398,43 +262,20 @@ fn snapshot_activity_only_the_cursor_entry_wraps() {
     // long command is readable in full while the surrounding log stays one row
     // per entry.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:35".into(),
-            tool: "Bash".into(),
-            label: "cargo test".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:34".into(),
-            tool: "Bash".into(),
-            label: r#"rg -n "quota" src/ui/bottom/activity.rs | head -20 && cargo clippy --all-targets"#.into(),
-        },
-        ActivityEntry {
-            timestamp: "10:33".into(),
-            tool: "Edit".into(),
-            label: "activity.rs".into(),
-        },
-        ActivityEntry {
-            timestamp: "10:32".into(),
-            tool: "Read".into(),
-            label: "main.rs".into(),
-        },
+        make_activity("10:35", "Bash", "cargo test"),
+        make_activity(
+            "10:34",
+            "Bash",
+            r#"rg -n "quota" src/ui/bottom/activity.rs | head -20 && cargo clippy --all-targets"#,
+        ),
+        make_activity("10:33", "Edit", "activity.rs"),
+        make_activity("10:32", "Read", "main.rs"),
     ];
     state.activity.move_selection(1);
 
@@ -457,18 +298,7 @@ fn snapshot_activity_cursor_marks_the_selected_entry() {
     // The cursor is the entry `y` copies, so it has to be visible: `┃` sits on
     // the selected entry's rows and every other row keeps the gutter blank.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::Panes;
@@ -501,18 +331,7 @@ fn snapshot_activity_cursor_scrolls_itself_into_view() {
     // instead of showing the top of the log, so what is highlighted is always
     // on screen.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
@@ -549,33 +368,18 @@ fn snapshot_activity_tall_cursor_entry_shows_its_head() {
     // (the literal "scroll it into view" rule) would hide the beginning of the
     // entry the cursor is on.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::Activity;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.activity.entries = vec![
-        ActivityEntry {
-            timestamp: "10:40".into(),
-            tool: "Bash".into(),
-            label: r#"git -C /Users/ghot/dotfiles status --short; rg -n "alpha" a.rs; rg -n "beta" b.rs; rg -n "gamma" c.rs; rg -n "delta" d.rs; rg -n "epsilon" e.rs"#.into(),
-        },
-        ActivityEntry {
-            timestamp: "10:39".into(),
-            tool: "Bash".into(),
-            label: "cargo test".into(),
-        },
+        make_activity(
+            "10:40",
+            "Bash",
+            r#"git -C /Users/ghot/dotfiles status --short; rg -n "alpha" a.rs; rg -n "beta" b.rs; rg -n "gamma" c.rs; rg -n "delta" d.rs; rg -n "epsilon" e.rs"#,
+        ),
+        make_activity("10:39", "Bash", "cargo test"),
     ];
     // The cursor sits on the tall entry (the newest one).
     state.activity.select_first();
@@ -597,24 +401,9 @@ fn snapshot_activity_tall_cursor_entry_shows_its_head() {
 #[test]
 fn snapshot_tab_bar_renders_both_labels() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Edit".into(),
-        label: "test".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "Edit", "test")];
 
     let output = render_to_string(&mut state, 28, 14);
     insta::assert_snapshot!(output, @"
@@ -630,18 +419,7 @@ fn snapshot_tab_bar_renders_both_labels() {
 #[test]
 fn snapshot_git_full_info_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -650,20 +428,8 @@ fn snapshot_git_full_info_ui() {
     state.git.ahead_behind = Some((0, 0));
     state.git.diff_stat = Some((120, 30));
     state.git.unstaged_files = vec![
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "src/state.rs".into(),
-            additions: 42,
-            deletions: 10,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "src/ui/bottom.rs".into(),
-            additions: 85,
-            deletions: 20,
-            path: String::new(),
-        },
+        make_git_file('M', "src/state.rs", 42, 10),
+        make_git_file('M', "src/ui/bottom.rs", 85, 20),
     ];
     state.git.untracked_files = vec!["new_file.rs".into()];
 
@@ -689,18 +455,7 @@ fn snapshot_git_full_info_ui() {
 #[test]
 fn snapshot_git_diff_summary_tight_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -722,31 +477,14 @@ fn snapshot_git_diff_summary_tight_ui() {
 #[test]
 fn snapshot_git_staged_file_diff_right_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
     state.git.diff_stat = Some((10, 2));
-    state.git.staged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "app.rs".into(),
-        additions: 10,
-        deletions: 2,
-        path: String::new(),
-    }];
+    state.git.staged_files = vec![make_git_file('M', "app.rs", 10, 2)];
 
     let plain = render_to_string(&mut state, 28, 18);
     insta::assert_snapshot!(plain, @"
@@ -764,31 +502,19 @@ fn snapshot_git_staged_file_diff_right_ui() {
 #[test]
 fn snapshot_git_unstaged_long_name_diff_right_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
     state.git.diff_stat = Some((150, 50));
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "very-long-filename-that-should-be-truncated.rs".into(),
-        additions: 150,
-        deletions: 50,
-        path: String::new(),
-    }];
+    state.git.unstaged_files = vec![make_git_file(
+        'M',
+        "very-long-filename-that-should-be-truncated.rs",
+        150,
+        50,
+    )];
 
     let plain = render_to_string(&mut state, 28, 18);
     insta::assert_snapshot!(plain, @"
@@ -806,38 +532,20 @@ fn snapshot_git_unstaged_long_name_diff_right_ui() {
 #[test]
 fn snapshot_git_long_filename_truncated_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
     state.git.unstaged_files = vec![
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "very-long-filename-that-should-be-truncated.rs".into(),
-            additions: 150,
-            deletions: 50,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "short.rs".into(),
-            additions: 8,
-            deletions: 2,
-            path: String::new(),
-        },
+        make_git_file(
+            'M',
+            "very-long-filename-that-should-be-truncated.rs",
+            150,
+            50,
+        ),
+        make_git_file('M', "short.rs", 8, 2),
     ];
 
     // Verify the long filename is truncated (contains ellipsis)
@@ -860,73 +568,20 @@ fn snapshot_git_long_filename_truncated_ui() {
 #[test]
 fn snapshot_git_more_than_5_files() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
     state.git.unstaged_files = vec![
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "a.rs".into(),
-            additions: 100,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "b.rs".into(),
-            additions: 80,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "c.rs".into(),
-            additions: 60,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "d.rs".into(),
-            additions: 40,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "e.rs".into(),
-            additions: 20,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "f.rs".into(),
-            additions: 10,
-            deletions: 0,
-            path: String::new(),
-        },
-        tmux_agent_sidebar::git::GitFileEntry {
-            status: 'M',
-            name: "g.rs".into(),
-            additions: 5,
-            deletions: 0,
-            path: String::new(),
-        },
+        make_git_file('M', "a.rs", 100, 0),
+        make_git_file('M', "b.rs", 80, 0),
+        make_git_file('M', "c.rs", 60, 0),
+        make_git_file('M', "d.rs", 40, 0),
+        make_git_file('M', "e.rs", 20, 0),
+        make_git_file('M', "f.rs", 10, 0),
+        make_git_file('M', "g.rs", 5, 0),
     ];
 
     // Verify file list rendering (scroll to see overflow)
@@ -980,18 +635,7 @@ fn snapshot_git_more_than_5_files() {
 #[test]
 fn snapshot_git_branch_only_no_changes() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1012,18 +656,7 @@ fn snapshot_git_branch_only_no_changes() {
 #[test]
 fn snapshot_git_pr_number_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1065,7 +698,7 @@ fn snapshot_git_pr_number_ui() {
 #[test]
 fn test_normalize_git_url() {
     // Test via state: set remote URL and check it's normalized
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.git.remote_url = "https://github.com/user/repo".into();
     assert_eq!(state.git.remote_url, "https://github.com/user/repo");
 }
@@ -1073,18 +706,7 @@ fn test_normalize_git_url() {
 #[test]
 fn snapshot_git_pr_with_diff_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1110,18 +732,7 @@ fn snapshot_subagents_tree_ui() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.subagents = vec!["Explore #1".into(), "Plan".into(), "Explore #2".into()];
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     let output = render_to_string(&mut state, 40, 28);
     insta::assert_snapshot!(output, @"
@@ -1145,18 +756,7 @@ fn snapshot_subagent_long_name_truncated_ui() {
         "claude-code-guide".into(),
     ];
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     // Narrow width (28) to force truncation of long subagent names
     let output = render_to_string(&mut state, 28, 27);
@@ -1179,18 +779,7 @@ fn snapshot_subagent_long_name_truncated_ui() {
 #[test]
 fn snapshot_activity_empty_centered_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.bottom_tab = BottomTab::Activity;
     // No activity entries — should show centered "No activity yet"
 
@@ -1208,18 +797,7 @@ fn snapshot_activity_empty_centered_ui() {
 #[test]
 fn snapshot_git_clean_centered_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.bottom_tab = BottomTab::GitStatus;
     // No git info — should show centered "Working tree clean"
 
@@ -1242,18 +820,7 @@ fn snapshot_git_branch_loaded_no_changes_shows_inline_clean() {
     // the early-return "centered clean" path was skipped, falling through
     // to a different "inline clean" layout. Now both paths are consistent.
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1277,18 +844,7 @@ fn snapshot_git_branch_loaded_no_changes_shows_inline_clean() {
 fn snapshot_git_no_data_shows_centered_clean() {
     // When no git data is loaded at all, should show centered "Working tree clean"
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1311,18 +867,7 @@ fn snapshot_git_no_data_shows_centered_clean() {
 #[test]
 fn test_git_behind_only() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1343,18 +888,7 @@ fn test_git_behind_only() {
 #[test]
 fn test_git_ahead_and_behind() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1377,18 +911,7 @@ fn test_git_ahead_and_behind() {
 #[test]
 fn test_git_diff_insertions_only() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1410,18 +933,7 @@ fn test_git_diff_insertions_only() {
 #[test]
 fn test_git_diff_deletions_only() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1443,16 +955,7 @@ fn test_git_diff_deletions_only() {
 #[test]
 fn snapshot_branch_truncated_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@0".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     // Use a repo group with a long branch name via PaneGitInfo
     state.repo_groups = vec![tmux_agent_sidebar::group::RepoGroup {
         name: "dotfiles".into(),
@@ -1483,18 +986,7 @@ fn snapshot_branch_truncated_ui() {
 #[test]
 fn snapshot_git_staged_unstaged_untracked_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1550,18 +1042,7 @@ fn snapshot_git_staged_unstaged_untracked_ui() {
 #[test]
 fn snapshot_git_long_branch_with_pr_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1569,13 +1050,7 @@ fn snapshot_git_long_branch_with_pr_ui() {
     state.git.branch = "feature/very-long-branch-name".into();
     state.git.pr_number = Some("123".into());
     state.git.diff_stat = Some((5, 2));
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "main.rs".into(),
-        additions: 5,
-        deletions: 2,
-        path: String::new(),
-    }];
+    state.git.unstaged_files = vec![make_git_file('M', "main.rs", 5, 2)];
 
     let output = render_to_string(&mut state, 28, 24);
     insta::assert_snapshot!(output, @"
@@ -1596,31 +1071,14 @@ fn snapshot_git_long_branch_with_pr_ui() {
 #[test]
 fn snapshot_git_staged_only_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
     state.git.diff_stat = Some((20, 0));
-    state.git.staged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'A',
-        name: "new_feature.rs".into(),
-        additions: 20,
-        deletions: 0,
-        path: String::new(),
-    }];
+    state.git.staged_files = vec![make_git_file('A', "new_feature.rs", 20, 0)];
 
     let output = render_to_string(&mut state, 28, 24);
     insta::assert_snapshot!(output, @"
@@ -1640,18 +1098,7 @@ fn snapshot_git_staged_only_ui() {
 #[test]
 fn snapshot_git_many_files_more_indicator_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1692,18 +1139,7 @@ fn snapshot_git_many_files_more_indicator_ui() {
 #[test]
 fn snapshot_git_more_than_10_files_ui() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -1752,16 +1188,7 @@ fn snapshot_focused_group_active_border_styled() {
     let mut pane2 = make_pane(AgentType::Codex, PaneStatus::Idle);
     pane2.pane_id = "%2".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@0".into(),
-            window_name: "fish".into(),
-            window_active: true,
-            auto_rename: true,
-            panes: vec![pane1.clone(), pane2.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![
         tmux_agent_sidebar::group::RepoGroup {
             name: "dotfiles".into(),
@@ -1822,18 +1249,7 @@ fn snapshot_focused_group_active_border_styled() {
 #[test]
 fn test_pet_enabled_preserves_bottom_panel_border() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
     state.pet_enabled = true;
 

@@ -144,6 +144,7 @@ pub(in crate::cli::hook) fn on_session_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::hook::context::make_ctx;
     use std::fs;
 
     #[test]
@@ -192,14 +193,7 @@ mod tests {
     }
 
     fn basic_ctx() -> AgentContext<'static> {
-        AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        }
+        make_ctx("claude", "/repo", "default", &None, &None)
     }
 
     #[test]
@@ -261,14 +255,8 @@ mod tests {
     fn on_session_start_sets_agent_and_idle_status() {
         let _guard = tmux::test_mock::install();
         let pane = "%NEW_SESSION";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &Some("sess-123".into()),
-        };
+        let session_id = Some("sess-123".into());
+        let ctx = make_ctx("claude", "/repo", "default", &None, &session_id);
 
         let exit = on_session_start(pane, &ctx, "");
         assert_eq!(exit, 0);
@@ -343,14 +331,7 @@ mod tests {
         tmux::test_mock::set(pane, PENDING_SESSION_END, "1");
         tmux::test_mock::set(pane, PENDING_WORKTREE_REMOVE, "1");
 
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = basic_ctx();
         on_session_start(pane, &ctx, "");
 
         assert!(

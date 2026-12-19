@@ -1,4 +1,4 @@
-use super::{AppState, RepoFilter, StatusFilter};
+use super::{AppState, RepoFilter};
 use crate::ui::{FILTER_GROUP_GAP, FILTER_ICON_COUNT_GAP, HEADER_NOTICE_SLOT_WIDTH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,7 +258,6 @@ impl AppState {
         }
         self.timers.last_filter_click = now;
 
-        let (all, running, background, waiting, idle, error) = self.status_counts();
         // Layout after the three-column notices slot:
         // " N   N   N   N   N   N"
         // Each filter item renders as `icon(1) + gap(1) + count`.
@@ -272,34 +271,9 @@ impl AppState {
         };
         let mut used = 0usize;
         let item_prefix_width = 1 + FILTER_ICON_COUNT_GAP;
-        let items: Vec<(StatusFilter, usize)> = vec![
-            (
-                StatusFilter::All,
-                item_prefix_width + format!("{all}").len(),
-            ),
-            (
-                StatusFilter::Running,
-                item_prefix_width + format!("{running}").len(),
-            ),
-            (
-                StatusFilter::Background,
-                item_prefix_width + format!("{background}").len(),
-            ),
-            (
-                StatusFilter::Waiting,
-                item_prefix_width + format!("{waiting}").len(),
-            ),
-            (
-                StatusFilter::Idle,
-                item_prefix_width + format!("{idle}").len(),
-            ),
-            (
-                StatusFilter::Error,
-                item_prefix_width + format!("{error}").len(),
-            ),
-        ];
         let col = col as usize;
-        for (i, (filter, width)) in items.iter().enumerate() {
+        for (i, (filter, count)) in self.filter_counts().into_iter().enumerate() {
+            let width = item_prefix_width + count.to_string().len();
             let separator_width = usize::from(i > 0) * FILTER_GROUP_GAP;
             if used + separator_width + width > max_status_width {
                 return;
@@ -307,7 +281,7 @@ impl AppState {
             x += separator_width;
             used += separator_width;
             if col >= x && col < x + width {
-                self.global.status_filter = *filter;
+                self.global.status_filter = filter;
                 self.global.save_filter();
                 self.rebuild_row_targets();
                 return;

@@ -5,6 +5,7 @@
 //! all fire in lockstep.
 
 use super::AppState;
+use crate::ui::pet::{self, PetState};
 
 pub(crate) fn reseed_pet_idle_motion(state: &mut AppState) {
     const A: usize = 1664525;
@@ -61,50 +62,65 @@ impl AppState {
             .count()
     }
 
+    fn change_pose(&mut self, pose: PetState) {
+        // A mid-stride reversal keeps the walk clock and seed.
+        let reversing = matches!(
+            (self.pet_state, pose),
+            (PetState::WalkRight, PetState::WalkLeft) | (PetState::WalkLeft, PetState::WalkRight)
+        );
+        if !reversing {
+            self.pet_walk_tick = 0;
+            self.pet_walk_seed = 1;
+        }
+        self.pet_state = pose;
+        self.pet_frame = 0;
+        self.pet_working_frame_tick = 0;
+        self.pet_walk_bounce_next_tick = 0;
+        self.pet_walk_bounce_lift_until = 0;
+    }
+
+    fn advance_frame(&mut self) {
+        self.pet_frame = match self.pet_frame {
+            1 => 2,
+            2 => 3,
+            _ => 1,
+        };
+    }
+
+    fn clear_paper(&mut self) {
+        self.pet_working_paper_timer = 0;
+        self.pet_working_paper_next_lift_tick = 0;
+        self.pet_working_paper_lift_until = 0;
+        self.pet_working_paper_x_offset = 0;
+    }
+
     /// Advance pet animation state. Called every spinner tick (200ms).
     pub fn tick_pet(&mut self, panel_width: u16) {
-        let running_count = self.running_count();
-
-        // Pet stops so the seated sprite leaves one column before the desk.
-        let working_width = crate::ui::pet::CHAIR_WIDTH + 3;
-        let stop_x = panel_width.saturating_sub(
-            crate::ui::pet::DESK_OFFSET + crate::ui::pet::DESK_WIDTH + working_width,
-        );
-
-        fn walk_step(distance: u16) -> u16 {
-            if distance > 8 { 2 } else { 1 }
-        }
-
+        let working = self.running_count() > 0;
         match self.pet_state {
-            crate::ui::pet::PetState::Idle => {
-                if running_count > 0 {
-                    self.pet_state = crate::ui::pet::PetState::WalkRight;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_tick = 0;
-                    self.pet_walk_seed = 1;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
-                    self.pet_x = self.pet_x.saturating_add(1);
-                } else {
-                    self.pet_bob_timer = (self.pet_bob_timer + 1) % crate::ui::pet::BOB_INTERVAL;
-                    if self.pet_bob_timer == 0 {
-                        reseed_pet_idle_motion(self);
-                    }
+            PetState::Idle if working => {
+                self.change_pose(PetState::WalkRight);
+                self.pet_x = self.pet_x.saturating_add(1);
+            }
+            PetState::Idle => {
+                self.pet_bob_timer = (self.pet_bob_timer + 1) % pet::BOB_INTERVAL;
+                if self.pet_bob_timer == 0 {
+                    reseed_pet_idle_motion(self);
                 }
             }
-            crate::ui::pet::PetState::WalkRight => {
-                if running_count == 0 {
-                    self.pet_state = crate::ui::pet::PetState::WalkLeft;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
-                    return;
-                }
-                let remaining = stop_x.saturating_sub(self.pet_x);
-                let step = walk_step(remaining);
-                self.pet_x = self.pet_x.saturating_add(step);
+            PetState::WalkRight if !working => self.change_pose(PetState::WalkLeft),
+            PetState::WalkLeft if working => self.change_pose(PetState::WalkRight),
+            PetState::WalkLeft | PetState::WalkRight => {
+                // Leave one column between the seated sprite and the desk.
+                let desk = panel_width
+                    .saturating_sub(pet::DESK_OFFSET + pet::DESK_WIDTH + pet::CHAIR_WIDTH + 3);
+                let target = if working { desk } else { pet::PET_HOME_X };
+                let distance = if working {
+                    target.saturating_sub(self.pet_x)
+                } else {
+                    self.pet_x.saturating_sub(target)
+                };
+                let step = if distance > 8 { 2 } else { 1 };
                 self.pet_walk_tick = self.pet_walk_tick.saturating_add(1);
                 if self.pet_walk_bounce_next_tick == 0 {
                     reseed_pet_walk_bounce(self);
@@ -113,25 +129,27 @@ impl AppState {
                     self.pet_walk_bounce_lift_until = self.pet_walk_tick + 2;
                     reseed_pet_walk_bounce(self);
                 }
-                self.pet_frame = match self.pet_frame {
-                    1 => 2,
-                    2 => 3,
-                    _ => 1,
-                };
-                if self.pet_x >= stop_x {
-                    self.pet_x = stop_x;
-                    self.pet_state = crate::ui::pet::PetState::Working;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_tick = 0;
-                    self.pet_walk_seed = 1;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
+                self.advance_frame();
+                if distance > step {
+                    if working {
+                        self.pet_x += step;
+                    } else {
+                        self.pet_x -= step;
+                    }
+                } else if working {
+                    self.pet_x = target;
+                    self.change_pose(PetState::Working);
                     self.pet_working_paper_timer = 0;
                     reseed_pet_working_paper_motion(self);
+                } else {
+                    self.pet_x = target;
+                    self.change_pose(PetState::Idle);
+                    self.pet_bob_timer = 0;
+                    self.clear_paper();
+                    reseed_pet_idle_motion(self);
                 }
             }
-            crate::ui::pet::PetState::Working => {
+            PetState::Working => {
                 if self.pet_working_paper_next_lift_tick == 0 {
                     reseed_pet_working_paper_motion(self);
                 }
@@ -143,67 +161,12 @@ impl AppState {
                 }
                 self.pet_working_frame_tick = self.pet_working_frame_tick.saturating_add(1);
                 if self.pet_working_frame_tick.is_multiple_of(2) {
-                    self.pet_frame = match self.pet_frame {
-                        1 => 2,
-                        2 => 3,
-                        _ => 1,
-                    };
+                    self.advance_frame();
                 }
-                if running_count == 0 {
-                    self.pet_state = crate::ui::pet::PetState::WalkLeft;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_tick = 0;
-                    self.pet_walk_seed = 1;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
-                    self.pet_working_paper_timer = 0;
-                    self.pet_working_paper_next_lift_tick = 0;
-                    self.pet_working_paper_lift_until = 0;
-                    self.pet_working_paper_x_offset = 0;
+                if !working {
+                    self.change_pose(PetState::WalkLeft);
+                    self.clear_paper();
                     self.pet_working_paper_seed = 1;
-                }
-            }
-            crate::ui::pet::PetState::WalkLeft => {
-                if running_count > 0 {
-                    self.pet_state = crate::ui::pet::PetState::WalkRight;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
-                    return;
-                }
-                let remaining = self.pet_x.saturating_sub(crate::ui::pet::PET_HOME_X);
-                let step = walk_step(remaining);
-                self.pet_x = self.pet_x.saturating_sub(step);
-                self.pet_walk_tick = self.pet_walk_tick.saturating_add(1);
-                if self.pet_walk_bounce_next_tick == 0 {
-                    reseed_pet_walk_bounce(self);
-                }
-                if self.pet_walk_tick >= self.pet_walk_bounce_next_tick {
-                    self.pet_walk_bounce_lift_until = self.pet_walk_tick + 2;
-                    reseed_pet_walk_bounce(self);
-                }
-                self.pet_frame = match self.pet_frame {
-                    1 => 2,
-                    2 => 3,
-                    _ => 1,
-                };
-                if self.pet_x <= crate::ui::pet::PET_HOME_X {
-                    self.pet_x = crate::ui::pet::PET_HOME_X;
-                    self.pet_state = crate::ui::pet::PetState::Idle;
-                    self.pet_frame = 0;
-                    self.pet_working_frame_tick = 0;
-                    self.pet_walk_tick = 0;
-                    self.pet_walk_seed = 1;
-                    self.pet_walk_bounce_next_tick = 0;
-                    self.pet_walk_bounce_lift_until = 0;
-                    self.pet_bob_timer = 0;
-                    self.pet_working_paper_timer = 0;
-                    self.pet_working_paper_next_lift_tick = 0;
-                    self.pet_working_paper_lift_until = 0;
-                    self.pet_working_paper_x_offset = 0;
-                    reseed_pet_idle_motion(self);
                 }
             }
         }
@@ -214,32 +177,41 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::group::{PaneGitInfo, RepoGroup};
-    use crate::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode, WorktreeMetadata};
+    use crate::tmux::{PaneInfo, PaneStatus};
 
     fn test_pane(id: &str) -> PaneInfo {
         PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
             status: PaneStatus::Idle,
-            attention: false,
-            agent: AgentType::Claude,
-            path: "/tmp".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane(id)
         }
+    }
+
+    fn state_with_agent(status: PaneStatus) -> AppState {
+        let mut state = AppState::new("%0".into());
+        let mut pane = test_pane("1");
+        pane.status = status;
+        state.repo_groups = vec![RepoGroup {
+            name: "repo".into(),
+            has_focus: false,
+            panes: vec![(pane, PaneGitInfo::default())],
+        }];
+        state
+    }
+
+    #[test]
+    fn reversal_resets_bounce_but_preserves_walk_clock() {
+        let mut state = state_with_agent(PaneStatus::Idle);
+        state.pet_state = PetState::WalkRight;
+        state.pet_walk_tick = 7;
+        state.pet_walk_seed = 42;
+        state.pet_walk_bounce_next_tick = 10;
+        state.pet_walk_bounce_lift_until = 8;
+
+        state.tick_pet(60);
+        assert_eq!(state.pet_walk_tick, 7);
+        assert_eq!(state.pet_walk_seed, 42);
+        assert_eq!(state.pet_walk_bounce_next_tick, 0);
+        assert_eq!(state.pet_walk_bounce_lift_until, 0);
     }
 
     #[test]
@@ -269,14 +241,7 @@ mod tests {
 
     #[test]
     fn tick_pet_idle_to_walk_right_on_running() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Running;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Running);
         state.tick_pet(60);
         assert!(matches!(
             state.pet_state,
@@ -316,14 +281,7 @@ mod tests {
     fn tick_pet_walks_to_work_for_a_background_only_agent() {
         // Regression: fork-added `Background` panes are still working, so a
         // Background-only sidebar must not send the pet home.
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Background;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Background);
         state.tick_pet(60);
         assert!(matches!(
             state.pet_state,
@@ -334,14 +292,7 @@ mod tests {
 
     #[test]
     fn tick_pet_works_for_a_waiting_only_agent() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Waiting;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Waiting);
         state.pet_state = crate::ui::pet::PetState::Working;
         state.pet_x = 40;
         state.tick_pet(60);
@@ -350,14 +301,7 @@ mod tests {
 
     #[test]
     fn tick_pet_walk_right_to_working_at_desk() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Running;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Running);
         let panel_width = 60u16;
         let working_width = crate::ui::pet::CHAIR_WIDTH + 3;
         let stop_x = panel_width.saturating_sub(
@@ -371,14 +315,7 @@ mod tests {
 
     #[test]
     fn tick_pet_walk_right_schedules_bounce() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Running;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Running);
         state.pet_state = crate::ui::pet::PetState::WalkRight;
         state.pet_x = 20;
 
@@ -390,14 +327,7 @@ mod tests {
 
     #[test]
     fn tick_pet_walk_right_returns_to_walk_left_when_running_stops() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Idle;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Idle);
         state.pet_state = crate::ui::pet::PetState::WalkRight;
         state.pet_x = 20;
 
@@ -413,14 +343,7 @@ mod tests {
 
     #[test]
     fn tick_pet_working_to_walk_left_when_no_running() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Idle;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Idle);
         state.pet_state = crate::ui::pet::PetState::Working;
         state.pet_x = 40;
         state.tick_pet(60);
@@ -432,14 +355,7 @@ mod tests {
 
     #[test]
     fn tick_pet_working_holds_hand_frame_for_two_ticks() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Running;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Running);
         state.pet_state = crate::ui::pet::PetState::Working;
         state.pet_x = 40;
         state.pet_frame = 1;
@@ -453,14 +369,7 @@ mod tests {
 
     #[test]
     fn tick_pet_walk_left_returns_to_walk_right_when_running_resumes() {
-        let mut state = AppState::new("%0".into());
-        let mut pane = test_pane("1");
-        pane.status = PaneStatus::Running;
-        state.repo_groups = vec![RepoGroup {
-            name: "repo".into(),
-            has_focus: false,
-            panes: vec![(pane, PaneGitInfo::default())],
-        }];
+        let mut state = state_with_agent(PaneStatus::Running);
         state.pet_state = crate::ui::pet::PetState::WalkLeft;
         state.pet_x = 20;
 

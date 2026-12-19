@@ -2,27 +2,15 @@
 mod test_helpers;
 
 use test_helpers::*;
-use tmux_agent_sidebar::activity::ActivityEntry;
 use tmux_agent_sidebar::state::{BottomTab, Focus};
-use tmux_agent_sidebar::tmux::{AgentType, PaneStatus, SessionInfo, WindowInfo};
+use tmux_agent_sidebar::tmux::{AgentType, PaneStatus};
 
 // ─── Styled Snapshot Tests for Selection and Focus ─────────────────
 
 #[test]
 fn snapshot_selected_focused_styled() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = true;
     select_pane(&mut state, "%1");
     state.bottom_panel_height = 0;
@@ -46,25 +34,10 @@ fn snapshot_selected_focused_styled() {
 #[test]
 fn snapshot_activity_focused_styled() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Edit".into(),
-        label: "src/main.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "Edit", "src/main.rs")];
 
     // Styled snapshot locks in the focused group header accent (fg:153) and
     // the active-panel border color.
@@ -89,25 +62,10 @@ fn snapshot_activity_focused_styled() {
 #[test]
 fn snapshot_activity_unfocused_styled() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.focus = Focus::Panes; // not activity
     state.focus_state.sidebar_focused = true;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Edit".into(),
-        label: "src/main.rs".into(),
-    }];
+    state.activity.entries = vec![make_activity("10:32", "Edit", "src/main.rs")];
 
     // Styled snapshot locks in the unfocused bottom-panel border
     // (border_inactive fg:240).
@@ -132,18 +90,7 @@ fn snapshot_activity_unfocused_styled() {
 #[test]
 fn bottom_tab_activity_uses_accent_when_selected() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.bottom_tab = BottomTab::Activity;
@@ -171,18 +118,7 @@ fn bottom_tab_activity_uses_accent_when_selected() {
 #[test]
 fn bottom_tab_git_uses_accent_when_selected() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.bottom_tab = BottomTab::GitStatus;
@@ -212,18 +148,7 @@ fn bottom_tab_git_uses_accent_when_selected() {
 #[test]
 fn selection_marker_uses_accent_color_with_selection_bg() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = true;
     state.focus_state.focus = Focus::Panes;
     select_pane(&mut state, "%1");
@@ -262,18 +187,7 @@ fn selection_marker_uses_accent_color_with_selection_bg() {
 #[test]
 fn selection_bg_covers_inner_padding() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = true;
     state.focus_state.focus = Focus::Panes;
     select_pane(&mut state, "%1");
@@ -311,18 +225,7 @@ fn selection_bg_covers_inner_padding() {
 #[test]
 fn no_selection_bg_when_not_selected() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false; // not focused → no selection
 
     // Styled snapshot locks in the absence of any selection background
@@ -363,18 +266,7 @@ fn snapshot_custom_theme_colors() {
     use tmux_agent_sidebar::ui::colors::ColorTheme;
 
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     // Override theme with custom colors
     state.theme = ColorTheme {
@@ -431,18 +323,7 @@ fn quota_block_styles_each_number_by_its_own_remaining_level() {
     use tmux_agent_sidebar::quota::{QuotaFetch, QuotaWindow, Subscription};
 
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     select_pane(&mut state, "%1");
     state.bottom_panel_height = 0;
 
@@ -504,28 +385,17 @@ fn quota_block_styles_each_number_by_its_own_remaining_level() {
 #[test]
 fn snapshot_activity_command_highlight_styled() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     // Unfocused: the block keeps one row per entry, which is where the syntax
     // colors have to carry the whole line on their own.
     state.focus_state.focus = Focus::Panes;
     state.focus_state.sidebar_focused = true;
     state.bottom_tab = BottomTab::Activity;
-    state.activity.entries = vec![ActivityEntry {
-        timestamp: "10:32".into(),
-        tool: "Bash".into(),
-        label: r#"rg -n "setup" src/main.rs"#.into(),
-    }];
+    state.activity.entries = vec![make_activity(
+        "10:32",
+        "Bash",
+        r#"rg -n "setup" src/main.rs"#,
+    )];
 
     // Styled snapshot locks the token palette: the command word in the body
     // color and bold, the tool name in the Command tool color, flags in

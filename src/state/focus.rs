@@ -176,33 +176,8 @@ mod tests {
 
     use crate::group::{PaneGitInfo, RepoGroup};
     use crate::state::layout::RowTarget;
-    use crate::tmux::{AgentType, PaneInfo, PaneStatus, PermissionMode, WorktreeMetadata};
 
-    fn test_pane(id: &str) -> PaneInfo {
-        PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
-            status: PaneStatus::Running,
-            attention: false,
-            agent: AgentType::Claude,
-            path: "/tmp".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
-        }
-    }
+    use crate::tmux::test_pane;
 
     #[test]
     fn pane_by_id_searches_all_groups() {

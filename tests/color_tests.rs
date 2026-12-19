@@ -5,7 +5,7 @@ use ratatui::style::Color;
 use test_helpers::*;
 use tmux_agent_sidebar::activity::{ActivityEntry, TaskProgress, TaskStatus, ToolColorClass};
 use tmux_agent_sidebar::state::{BottomTab, Focus};
-use tmux_agent_sidebar::tmux::{AgentType, PaneStatus, PermissionMode, SessionInfo, WindowInfo};
+use tmux_agent_sidebar::tmux::{AgentType, PaneStatus, PermissionMode};
 use tmux_agent_sidebar::ui::colors::ColorTheme;
 
 // ─── ColorTheme Default Values ──────────────────────────────────────
@@ -135,18 +135,7 @@ fn test_permission_mode_bypass_all_renders_danger_color() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.permission_mode = PermissionMode::BypassPermissions;
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Styled snapshot locks in the BypassAll `!` badge rendered with
@@ -186,18 +175,7 @@ fn test_permission_mode_full_auto_renders_auto_color() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.permission_mode = PermissionMode::Auto;
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Styled snapshot locks in the Auto `auto` badge rendered with
@@ -237,18 +215,7 @@ fn test_permission_mode_normal_no_badge() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
     // permission_mode is Normal by default in make_pane
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Snapshot locks in that the agent row shows no badge in Normal mode.
@@ -297,30 +264,13 @@ fn test_tool_color_all_branches() {
 #[test]
 fn test_git_summary_modified_uses_badge_auto_color() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "src/lib.rs".into(),
-        additions: 5,
-        deletions: 2,
-        path: String::new(),
-    }];
+    state.git.unstaged_files = vec![make_git_file('M', "src/lib.rs", 5, 2)];
 
     // Styled snapshot locks in the Modified file badge color
     // (badge_auto fg:221).
@@ -360,18 +310,7 @@ fn test_task_progress_line_uses_task_progress_color() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.pane_id = "%1".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Set task progress for pane %1
@@ -435,18 +374,7 @@ fn test_subagent_line_uses_subagent_color() {
     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
     pane.subagents = vec!["Explore #1".into()];
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Styled snapshot locks in the subagent line color (fg:73) plus the
@@ -489,18 +417,7 @@ fn test_response_arrow_uses_response_arrow_color() {
     pane.prompt = "Task completed successfully".into();
     pane.prompt_is_response = true;
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Styled snapshot locks in:
@@ -543,18 +460,7 @@ fn test_response_arrow_uses_response_arrow_color() {
 #[test]
 fn test_pr_link_uses_pr_link_color() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -612,18 +518,7 @@ fn test_pr_link_uses_pr_link_color() {
 #[test]
 fn test_diff_stat_added_uses_diff_added_color() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -680,18 +575,7 @@ fn test_diff_stat_added_uses_diff_added_color() {
 #[test]
 fn test_diff_stat_deleted_uses_diff_deleted_color() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
@@ -733,30 +617,13 @@ fn test_diff_stat_deleted_uses_diff_deleted_color() {
 #[test]
 fn test_file_change_stat_uses_file_change_color() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
 
     state.bottom_tab = BottomTab::GitStatus;
     state.focus_state.focus = Focus::ActivityLog;
     state.focus_state.sidebar_focused = true;
     state.git.branch = "main".into();
-    state.git.unstaged_files = vec![tmux_agent_sidebar::git::GitFileEntry {
-        status: 'M',
-        name: "lib.rs".into(),
-        additions: 40,
-        deletions: 10,
-        path: String::new(),
-    }];
+    state.git.unstaged_files = vec![make_git_file('M', "lib.rs", 40, 10)];
 
     // Styled snapshot locks in the `M lib.rs` row rendered with
     // badge_auto (fg:221) on the status glyph.
@@ -831,17 +698,7 @@ fn test_custom_theme_new_fields_override() {
 fn test_branch_color_in_agent_panel() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![tmux_agent_sidebar::group::RepoGroup {
+    let mut state = make_state_with_groups(vec![tmux_agent_sidebar::group::RepoGroup {
         name: "project".into(),
         has_focus: true,
         panes: vec![(
@@ -853,8 +710,7 @@ fn test_branch_color_in_agent_panel() {
                 worktree_name: None,
             },
         )],
-    }];
-    state.rebuild_row_targets();
+    }]);
     state.focus_state.sidebar_focused = false;
     state.bottom_panel_height = 0;
 
@@ -895,18 +751,7 @@ fn test_branch_color_in_agent_panel() {
 #[test]
 fn test_selection_bg_color_applied() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = true;
     select_pane(&mut state, "%1");
 
@@ -950,16 +795,7 @@ fn test_accent_vs_border_inactive_colors() {
     let mut pane2 = make_pane(AgentType::Codex, PaneStatus::Idle);
     pane2.pane_id = "%2".into();
 
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@0".into(),
-            window_name: "fish".into(),
-            window_active: true,
-            auto_rename: true,
-            panes: vec![pane1.clone(), pane2.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.repo_groups = vec![
         tmux_agent_sidebar::group::RepoGroup {
             name: "focused-repo".into(),
@@ -1017,16 +853,7 @@ fn test_accent_vs_border_inactive_colors() {
 #[test]
 fn test_running_status_color_in_output() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Running);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
+    let mut state = make_state();
     state.icons = tmux_agent_sidebar::ui::icons::StatusIcons::default();
     state.repo_groups = vec![make_repo_group("project", vec![pane])];
     state.rebuild_row_targets();
@@ -1066,18 +893,7 @@ fn test_running_status_color_in_output() {
 #[test]
 fn test_waiting_status_color_in_output() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Waiting);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
     state.bottom_panel_height = 0;
 
@@ -1115,18 +931,7 @@ fn test_waiting_status_color_in_output() {
 #[test]
 fn test_error_status_color_in_output() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Error);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
     state.bottom_panel_height = 0;
 
@@ -1184,7 +989,7 @@ fn test_status_signal_hierarchy_at_peak_phase() {
     reviewing.attention = true;
     reviewing.wait_reason = tmux_agent_sidebar::tmux::WAIT_REASON_RESPONSE_REVIEWING.into();
 
-    let mut state = make_state(vec![]);
+    let mut state = make_state();
     state.icons = tmux_agent_sidebar::ui::icons::StatusIcons::default();
     state.repo_groups = vec![make_repo_group(
         "signals",
@@ -1215,18 +1020,7 @@ fn test_status_signal_hierarchy_at_peak_phase() {
 #[test]
 fn test_idle_status_color_in_output() {
     let pane = make_pane(AgentType::Claude, PaneStatus::Idle);
-    let mut state = make_state(vec![SessionInfo {
-        session_name: "main".into(),
-        windows: vec![WindowInfo {
-            window_id: "@1".into(),
-            window_name: "project".into(),
-            window_active: true,
-            auto_rename: false,
-            panes: vec![pane.clone()],
-        }],
-    }]);
-    state.repo_groups = vec![make_repo_group("project", vec![pane])];
-    state.rebuild_row_targets();
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
     state.focus_state.sidebar_focused = false;
 
     // Styled snapshot locks in the idle status using status_idle

@@ -1,7 +1,7 @@
 //! Query views over effective usage records; no file I/O in the UI.
 #[cfg(test)]
 use super::Scanner;
-use super::{Tokens, pricing};
+use super::{Tokens, Window, pricing};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashSet;
@@ -25,13 +25,16 @@ pub enum Recent {
     ThirtyDays,
 }
 impl Recent {
-    pub fn next(self) -> Self {
+    fn window(self) -> Window {
         match self {
-            Self::Today => Self::Day,
-            Self::Day => Self::SevenDays,
-            Self::SevenDays => Self::ThirtyDays,
-            Self::ThirtyDays => Self::Today,
+            Self::Today => Window::Today,
+            Self::Day => Window::Last24Hours,
+            Self::SevenDays => Window::SevenDays,
+            Self::ThirtyDays => Window::ThirtyDays,
         }
+    }
+    pub fn next(self) -> Self {
+        self.window().next().recent()
     }
     pub fn index(self) -> usize {
         match self {
@@ -42,20 +45,10 @@ impl Recent {
         }
     }
     pub fn seconds(self) -> i64 {
-        match self {
-            Self::Today => 86400,
-            Self::Day => 86400,
-            Self::SevenDays => 604800,
-            Self::ThirtyDays => 2592000,
-        }
+        self.window().days() * super::SECS_PER_DAY
     }
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Today => "当天",
-            Self::Day => "24h",
-            Self::SevenDays => "7d",
-            Self::ThirtyDays => "30d",
-        }
+        self.window().label()
     }
 }
 
@@ -156,6 +149,11 @@ pub(super) fn summarize(scanner: &Scanner, now: i64, cycle_end: u64) -> Snapshot
     result
 }
 
+pub(super) fn cycle_start(now: u64, end: u64) -> Option<u64> {
+    let start = end.checked_sub(WEEK)?;
+    (start..end).contains(&now).then_some(start)
+}
+
 pub(super) fn empty_snapshot(now: i64, cycle_end: u64, incomplete: bool) -> Snapshot {
     let mut result = Snapshot {
         cycle_end,
@@ -163,25 +161,16 @@ pub(super) fn empty_snapshot(now: i64, cycle_end: u64, incomplete: bool) -> Snap
         incomplete,
         ..Snapshot::default()
     };
-    if cycle_end > now as u64 && cycle_end.saturating_sub(WEEK) <= now as u64 && cycle_end >= WEEK {
+    if let Some(start) = cycle_start(now as u64, cycle_end) {
         result.cycle = Some(Summary {
-            start: (cycle_end - WEEK) as i64,
+            start: start as i64,
             end: now,
             ..Summary::default()
         });
     }
-    for w in [
-        Recent::Today,
-        Recent::Day,
-        Recent::SevenDays,
-        Recent::ThirtyDays,
-    ] {
-        result.recent[w.index()] = Summary {
-            start: if w == Recent::Today {
-                super::local_day_start(now)
-            } else {
-                now - w.seconds()
-            },
+    for window in Window::ALL {
+        result.recent[window.recent().index()] = Summary {
+            start: window.start(now),
             end: now,
             ..Summary::default()
         };

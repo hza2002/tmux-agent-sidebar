@@ -98,48 +98,65 @@ pub const GRUVBOX_MATERIAL_PURPLE: Color = Color::Rgb(0xd3, 0x86, 0x9b);
 
 impl Default for ColorTheme {
     fn default() -> Self {
+        Self::from_options(&Default::default())
+    }
+}
+
+impl ColorTheme {
+    /// Load colors from tmux @sidebar_color_* variables, falling back to defaults.
+    pub fn from_options(all_opts: &std::collections::HashMap<String, String>) -> Self {
+        let read = |var: &str, fallback: Color| -> Color {
+            all_opts
+                .get(var)
+                .and_then(|s| parse_tmux_color(s))
+                .unwrap_or(fallback)
+        };
+
         Self {
-            accent: GRUVBOX_BRIGHT_YELLOW,
-            border_inactive: GRUVBOX_DARK2,
-            status_all: GRUVBOX_MATERIAL_PURPLE,
-            status_running: GRUVBOX_BRIGHT_GREEN,
-            status_background: GRUVBOX_BRIGHT_AQUA,
-            status_waiting: GRUVBOX_BRIGHT_YELLOW,
-            status_idle: GRUVBOX_BRIGHT_BLUE,
-            status_error: GRUVBOX_BRIGHT_RED,
+            accent: read(tmux::SIDEBAR_COLOR_ACCENT, GRUVBOX_BRIGHT_YELLOW),
+            border_inactive: read(tmux::SIDEBAR_COLOR_BORDER, GRUVBOX_DARK2),
+            status_all: read(tmux::SIDEBAR_COLOR_ALL, GRUVBOX_MATERIAL_PURPLE),
+            status_running: read(tmux::SIDEBAR_COLOR_RUNNING, GRUVBOX_BRIGHT_GREEN),
+            status_background: read(tmux::SIDEBAR_COLOR_BACKGROUND, GRUVBOX_BRIGHT_AQUA),
+            status_waiting: read(tmux::SIDEBAR_COLOR_WAITING, GRUVBOX_BRIGHT_YELLOW),
+            status_idle: read(tmux::SIDEBAR_COLOR_IDLE, GRUVBOX_BRIGHT_BLUE),
+            status_error: read(tmux::SIDEBAR_COLOR_ERROR, GRUVBOX_BRIGHT_RED),
             status_unknown: GRUVBOX_GRAY,
-            filter_inactive: GRUVBOX_DARK4,
-            agent_claude: GRUVBOX_MATERIAL_ORANGE,
-            agent_codex: GRUVBOX_MATERIAL_BLUE,
-            agent_kimi: GRUVBOX_MATERIAL_PURPLE,
+            filter_inactive: read(tmux::SIDEBAR_COLOR_FILTER_INACTIVE, GRUVBOX_DARK4),
+            agent_claude: read(tmux::SIDEBAR_COLOR_AGENT_CLAUDE, GRUVBOX_MATERIAL_ORANGE),
+            agent_codex: read(tmux::SIDEBAR_COLOR_AGENT_CODEX, GRUVBOX_MATERIAL_BLUE),
+            agent_kimi: read(tmux::SIDEBAR_COLOR_AGENT_KIMI, GRUVBOX_MATERIAL_PURPLE),
             // DeepSeek's brand blue is #4d6bfe, which only reaches 3.4:1
             // against the gruvbox background; this lighter step keeps the same
             // hue at 5.9:1 and stays distinct from Codex's pale blue.
-            agent_deepseek: Color::Rgb(0x7a, 0xa2, 0xf7),
-            agent_opencode: GRUVBOX_MATERIAL_AQUA,
-            pet_body: GRUVBOX_MATERIAL_ORANGE,
-            pet_eye: GRUVBOX_BRIGHT_GREEN,
-            text_active: GRUVBOX_LIGHT1,
-            text_muted: GRUVBOX_GRAY,
-            text_inactive: GRUVBOX_DARK4,
-            session_header: GRUVBOX_LIGHT3,
-            port: GRUVBOX_MATERIAL_BLUE,
-            wait_reason: GRUVBOX_BRIGHT_YELLOW,
-            selection_bg: GRUVBOX_DARK2,
-            branch: GRUVBOX_BRIGHT_AQUA,
+            agent_deepseek: read(
+                tmux::SIDEBAR_COLOR_AGENT_DEEPSEEK,
+                Color::Rgb(0x7a, 0xa2, 0xf7),
+            ),
+            agent_opencode: read(tmux::SIDEBAR_COLOR_AGENT_OPENCODE, GRUVBOX_MATERIAL_AQUA),
+            pet_body: read(tmux::SIDEBAR_COLOR_PET_BODY, GRUVBOX_MATERIAL_ORANGE),
+            pet_eye: read(tmux::SIDEBAR_COLOR_PET_EYE, GRUVBOX_BRIGHT_GREEN),
+            text_active: read(tmux::SIDEBAR_COLOR_TEXT_ACTIVE, GRUVBOX_LIGHT1),
+            text_muted: read(tmux::SIDEBAR_COLOR_TEXT_MUTED, GRUVBOX_GRAY),
+            text_inactive: read(tmux::SIDEBAR_COLOR_TEXT_INACTIVE, GRUVBOX_DARK4),
+            session_header: read(tmux::SIDEBAR_COLOR_SESSION, GRUVBOX_LIGHT3),
+            port: read(tmux::SIDEBAR_COLOR_PORT, GRUVBOX_MATERIAL_BLUE),
+            wait_reason: read(tmux::SIDEBAR_COLOR_WAIT_REASON, GRUVBOX_BRIGHT_YELLOW),
+            selection_bg: read(tmux::SIDEBAR_COLOR_SELECTION, GRUVBOX_DARK2),
+            branch: read(tmux::SIDEBAR_COLOR_BRANCH, GRUVBOX_BRIGHT_AQUA),
             badge_danger: GRUVBOX_BRIGHT_RED,
             badge_auto: GRUVBOX_MATERIAL_YELLOW,
             badge_plan: GRUVBOX_MATERIAL_BLUE,
-            task_progress: GRUVBOX_MATERIAL_YELLOW,
-            subagent: GRUVBOX_MATERIAL_BLUE,
-            commit_hash: GRUVBOX_GRAY,
-            diff_added: GRUVBOX_MATERIAL_GREEN,
-            diff_deleted: GRUVBOX_MATERIAL_RED,
-            file_change: GRUVBOX_MATERIAL_YELLOW,
-            pr_link: GRUVBOX_MATERIAL_BLUE,
-            section_title: GRUVBOX_LIGHT3,
-            activity_timestamp: GRUVBOX_DARK4,
-            response_arrow: GRUVBOX_MATERIAL_AQUA,
+            task_progress: read(tmux::SIDEBAR_COLOR_TASK_PROGRESS, GRUVBOX_MATERIAL_YELLOW),
+            subagent: read(tmux::SIDEBAR_COLOR_SUBAGENT, GRUVBOX_MATERIAL_BLUE),
+            commit_hash: read(tmux::SIDEBAR_COLOR_COMMIT_HASH, GRUVBOX_GRAY),
+            diff_added: read(tmux::SIDEBAR_COLOR_DIFF_ADDED, GRUVBOX_MATERIAL_GREEN),
+            diff_deleted: read(tmux::SIDEBAR_COLOR_DIFF_DELETED, GRUVBOX_MATERIAL_RED),
+            file_change: read(tmux::SIDEBAR_COLOR_FILE_CHANGE, GRUVBOX_MATERIAL_YELLOW),
+            pr_link: read(tmux::SIDEBAR_COLOR_PR_LINK, GRUVBOX_MATERIAL_BLUE),
+            section_title: read(tmux::SIDEBAR_COLOR_SECTION_TITLE, GRUVBOX_LIGHT3),
+            activity_timestamp: read(tmux::SIDEBAR_COLOR_ACTIVITY_TIMESTAMP, GRUVBOX_DARK4),
+            response_arrow: read(tmux::SIDEBAR_COLOR_RESPONSE_ARROW, GRUVBOX_MATERIAL_AQUA),
             activity_edit: GRUVBOX_MATERIAL_YELLOW,
             activity_command: GRUVBOX_MATERIAL_GREEN,
             activity_read: GRUVBOX_MATERIAL_BLUE,
@@ -151,91 +168,22 @@ impl Default for ColorTheme {
             pet_desk: GRUVBOX_DARK4,
             pet_chair: GRUVBOX_DARK2,
             pet_paper: GRUVBOX_LIGHT1,
-            quota_healthy: GRUVBOX_BRIGHT_GREEN,
-            quota_good: GRUVBOX_BRIGHT_AQUA,
-            quota_warn: GRUVBOX_BRIGHT_YELLOW,
-            quota_low: GRUVBOX_MATERIAL_ORANGE,
-            quota_critical: GRUVBOX_BRIGHT_RED,
+            quota_healthy: read(tmux::SIDEBAR_COLOR_QUOTA_HEALTHY, GRUVBOX_BRIGHT_GREEN),
+            quota_good: read(tmux::SIDEBAR_COLOR_QUOTA_GOOD, GRUVBOX_BRIGHT_AQUA),
+            quota_warn: read(tmux::SIDEBAR_COLOR_QUOTA_WARN, GRUVBOX_BRIGHT_YELLOW),
+            quota_low: read(tmux::SIDEBAR_COLOR_QUOTA_LOW, GRUVBOX_MATERIAL_ORANGE),
+            quota_critical: read(tmux::SIDEBAR_COLOR_QUOTA_CRITICAL, GRUVBOX_BRIGHT_RED),
             // DeepSeek spend row. The amount reuses the battery ladder above;
             // these four keep the row's other fields distinguishable from it
             // and from each other, and are tunable without touching code.
-            quota_spend_tokens: GRUVBOX_LIGHT3,
-            quota_spend_cache: GRUVBOX_BRIGHT_BLUE,
-            quota_spend_off_peak: GRUVBOX_BRIGHT_AQUA,
-            quota_spend_peak: GRUVBOX_BRIGHT_YELLOW,
+            quota_spend_tokens: read(tmux::SIDEBAR_COLOR_QUOTA_SPEND_TOKENS, GRUVBOX_LIGHT3),
+            quota_spend_cache: read(tmux::SIDEBAR_COLOR_QUOTA_SPEND_CACHE, GRUVBOX_BRIGHT_BLUE),
+            quota_spend_off_peak: read(
+                tmux::SIDEBAR_COLOR_QUOTA_SPEND_OFF_PEAK,
+                GRUVBOX_BRIGHT_AQUA,
+            ),
+            quota_spend_peak: read(tmux::SIDEBAR_COLOR_QUOTA_SPEND_PEAK, GRUVBOX_BRIGHT_YELLOW),
         }
-    }
-}
-
-impl ColorTheme {
-    /// Load colors from tmux @sidebar_color_* variables, falling back to defaults.
-    pub fn from_options(all_opts: &std::collections::HashMap<String, String>) -> Self {
-        let mut theme = Self::default();
-
-        let read = |var: &str, fallback: Color| -> Color {
-            all_opts
-                .get(var)
-                .and_then(|s| parse_tmux_color(s))
-                .unwrap_or(fallback)
-        };
-
-        theme.accent = read(tmux::SIDEBAR_COLOR_ACCENT, theme.accent);
-        theme.border_inactive = read(tmux::SIDEBAR_COLOR_BORDER, theme.border_inactive);
-        theme.status_all = read(tmux::SIDEBAR_COLOR_ALL, theme.status_all);
-        theme.status_running = read(tmux::SIDEBAR_COLOR_RUNNING, theme.status_running);
-        theme.status_background = read(tmux::SIDEBAR_COLOR_BACKGROUND, theme.status_background);
-        theme.status_waiting = read(tmux::SIDEBAR_COLOR_WAITING, theme.status_waiting);
-        theme.status_idle = read(tmux::SIDEBAR_COLOR_IDLE, theme.status_idle);
-        theme.status_error = read(tmux::SIDEBAR_COLOR_ERROR, theme.status_error);
-        theme.filter_inactive = read(tmux::SIDEBAR_COLOR_FILTER_INACTIVE, theme.filter_inactive);
-        theme.agent_claude = read(tmux::SIDEBAR_COLOR_AGENT_CLAUDE, theme.agent_claude);
-        theme.agent_codex = read(tmux::SIDEBAR_COLOR_AGENT_CODEX, theme.agent_codex);
-        theme.agent_kimi = read(tmux::SIDEBAR_COLOR_AGENT_KIMI, theme.agent_kimi);
-        theme.agent_deepseek = read(tmux::SIDEBAR_COLOR_AGENT_DEEPSEEK, theme.agent_deepseek);
-        theme.agent_opencode = read(tmux::SIDEBAR_COLOR_AGENT_OPENCODE, theme.agent_opencode);
-        theme.pet_body = read(tmux::SIDEBAR_COLOR_PET_BODY, theme.pet_body);
-        theme.pet_eye = read(tmux::SIDEBAR_COLOR_PET_EYE, theme.pet_eye);
-        theme.text_active = read(tmux::SIDEBAR_COLOR_TEXT_ACTIVE, theme.text_active);
-        theme.text_muted = read(tmux::SIDEBAR_COLOR_TEXT_MUTED, theme.text_muted);
-        theme.text_inactive = read(tmux::SIDEBAR_COLOR_TEXT_INACTIVE, theme.text_inactive);
-        theme.session_header = read(tmux::SIDEBAR_COLOR_SESSION, theme.session_header);
-        theme.port = read(tmux::SIDEBAR_COLOR_PORT, theme.port);
-        theme.wait_reason = read(tmux::SIDEBAR_COLOR_WAIT_REASON, theme.wait_reason);
-        theme.selection_bg = read(tmux::SIDEBAR_COLOR_SELECTION, theme.selection_bg);
-        theme.branch = read(tmux::SIDEBAR_COLOR_BRANCH, theme.branch);
-        theme.task_progress = read(tmux::SIDEBAR_COLOR_TASK_PROGRESS, theme.task_progress);
-        theme.subagent = read(tmux::SIDEBAR_COLOR_SUBAGENT, theme.subagent);
-        theme.commit_hash = read(tmux::SIDEBAR_COLOR_COMMIT_HASH, theme.commit_hash);
-        theme.diff_added = read(tmux::SIDEBAR_COLOR_DIFF_ADDED, theme.diff_added);
-        theme.diff_deleted = read(tmux::SIDEBAR_COLOR_DIFF_DELETED, theme.diff_deleted);
-        theme.file_change = read(tmux::SIDEBAR_COLOR_FILE_CHANGE, theme.file_change);
-        theme.pr_link = read(tmux::SIDEBAR_COLOR_PR_LINK, theme.pr_link);
-        theme.section_title = read(tmux::SIDEBAR_COLOR_SECTION_TITLE, theme.section_title);
-        theme.activity_timestamp = read(
-            tmux::SIDEBAR_COLOR_ACTIVITY_TIMESTAMP,
-            theme.activity_timestamp,
-        );
-        theme.response_arrow = read(tmux::SIDEBAR_COLOR_RESPONSE_ARROW, theme.response_arrow);
-        theme.quota_healthy = read(tmux::SIDEBAR_COLOR_QUOTA_HEALTHY, theme.quota_healthy);
-        theme.quota_good = read(tmux::SIDEBAR_COLOR_QUOTA_GOOD, theme.quota_good);
-        theme.quota_warn = read(tmux::SIDEBAR_COLOR_QUOTA_WARN, theme.quota_warn);
-        theme.quota_low = read(tmux::SIDEBAR_COLOR_QUOTA_LOW, theme.quota_low);
-        theme.quota_critical = read(tmux::SIDEBAR_COLOR_QUOTA_CRITICAL, theme.quota_critical);
-        theme.quota_spend_tokens = read(
-            tmux::SIDEBAR_COLOR_QUOTA_SPEND_TOKENS,
-            theme.quota_spend_tokens,
-        );
-        theme.quota_spend_cache = read(
-            tmux::SIDEBAR_COLOR_QUOTA_SPEND_CACHE,
-            theme.quota_spend_cache,
-        );
-        theme.quota_spend_off_peak = read(
-            tmux::SIDEBAR_COLOR_QUOTA_SPEND_OFF_PEAK,
-            theme.quota_spend_off_peak,
-        );
-        theme.quota_spend_peak = read(tmux::SIDEBAR_COLOR_QUOTA_SPEND_PEAK, theme.quota_spend_peak);
-
-        theme
     }
 
     pub fn status_color(&self, status: &PaneStatus, attention: bool) -> Color {

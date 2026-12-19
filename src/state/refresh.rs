@@ -591,35 +591,7 @@ fn is_cmd_token_byte(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tmux::{
-        AgentType, PaneInfo, PaneStatus, PermissionMode, SessionInfo, WindowInfo, WorktreeMetadata,
-    };
-
-    fn test_pane(id: &str) -> PaneInfo {
-        PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
-            status: PaneStatus::Running,
-            attention: false,
-            agent: AgentType::Claude,
-            path: "/tmp".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
-        }
-    }
+    use crate::tmux::{AgentType, PaneInfo, PaneStatus, SessionInfo, WindowInfo, test_pane};
 
     fn test_session(panes: Vec<PaneInfo>) -> Vec<SessionInfo> {
         vec![SessionInfo {

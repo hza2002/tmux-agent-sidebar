@@ -362,12 +362,10 @@ impl Window {
     }
 
     pub fn from_code(code: u8) -> Self {
-        match code {
-            3 => Window::Last24Hours,
-            1 => Window::SevenDays,
-            2 => Window::ThirtyDays,
-            _ => Window::Today,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|window| window.code() == code)
+            .unwrap_or_default()
     }
 }
 
@@ -394,12 +392,8 @@ impl CodexWindow {
     pub fn next_account(self) -> Self {
         match self {
             Self::Cycle => Self::Recent(Window::Today),
-            Self::Recent(window) => match window {
-                Window::Today => Self::Recent(Window::Last24Hours),
-                Window::Last24Hours => Self::Recent(Window::SevenDays),
-                Window::SevenDays => Self::Recent(Window::ThirtyDays),
-                Window::ThirtyDays => Self::Cycle,
-            },
+            Self::Recent(Window::ThirtyDays) => Self::Cycle,
+            Self::Recent(window) => Self::Recent(window.next()),
         }
     }
 }
@@ -411,19 +405,6 @@ pub enum IntervalStop {
     Cycle,
     Rolling(Window),
     Custom,
-}
-
-impl IntervalStop {
-    fn next(self) -> Self {
-        match self {
-            Self::Cycle => Self::Rolling(Window::Today),
-            Self::Rolling(Window::Today) => Self::Rolling(Window::Last24Hours),
-            Self::Rolling(Window::Last24Hours) => Self::Rolling(Window::SevenDays),
-            Self::Rolling(Window::SevenDays) => Self::Rolling(Window::ThirtyDays),
-            Self::Rolling(Window::ThirtyDays) => Self::Cycle,
-            Self::Custom => Self::Cycle,
-        }
-    }
 }
 
 /// `¥1.91`, `¥12.34`, `¥1,234.56`.
@@ -920,7 +901,6 @@ impl QuotaCycle {
         windows: &[crate::quota::QuotaWindow],
         now: u64,
     ) -> Self {
-        const WEEK: u64 = 7 * 24 * 60 * 60;
         let Some(account) = account else {
             return Self::default();
         };
@@ -928,7 +908,7 @@ impl QuotaCycle {
             .iter()
             .find(|window| window.label == "wk")
             .and_then(|window| window.resets_at)
-            .filter(|end| *end > now && *end >= WEEK && end.saturating_sub(WEEK) <= now);
+            .filter(|&end| metering::cycle_start(now, end).is_some());
         end.map_or_else(Self::default, |end| Self {
             account: Some(account.to_owned()),
             end,
@@ -944,7 +924,7 @@ impl QuotaCycle {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct UsageState {
     pub history: history::Health,
     /// DeepSeek's window; the DS row cycles independently.
@@ -973,28 +953,6 @@ pub struct UsageState {
     pub(crate) pane_activity: activity::PaneActivity,
 }
 
-impl Default for UsageState {
-    fn default() -> Self {
-        Self {
-            history: history::Health::default(),
-            selected: Window::Today,
-            codex_all: None,
-            codex_account: None,
-            codex_account_id: None,
-            codex_account_window: CodexWindow::Cycle,
-            codex_all_window: Window::Today,
-            daily: [false; 3],
-            cycle: Default::default(),
-            snapshot: None,
-            received: false,
-            spends: None,
-            force: std::sync::Arc::new(AtomicBool::new(false)),
-            activity: Default::default(),
-            pane_activity: Default::default(),
-        }
-    }
-}
-
 impl UsageState {
     /// Signed-in account's weekly cycle, when the live boundary matches.
     pub fn cycle_summary(&self, now: u64) -> Option<&metering::Summary> {
@@ -1008,43 +966,30 @@ impl UsageState {
     }
 
     pub fn summary(&self, row: UsageRow, now: u64) -> Option<&metering::Summary> {
-        match row {
-            UsageRow::DeepSeek => None,
+        let (snapshot, window) = match row {
+            UsageRow::DeepSeek => return None,
             UsageRow::CodexAccount => match self.codex_account_window {
-                CodexWindow::Cycle => self.cycle_summary(now),
-                CodexWindow::Recent(window) => self
-                    .codex_account
-                    .as_ref()
-                    .map(|s| &s.recent[window.recent().index()]),
+                CodexWindow::Cycle => return self.cycle_summary(now),
+                CodexWindow::Recent(window) => (self.codex_account.as_ref()?, window),
             },
-            UsageRow::CodexAll => self
-                .codex_all
-                .as_ref()
-                .map(|s| &s.recent[self.codex_all_window.recent().index()]),
-        }
+            UsageRow::CodexAll => (self.codex_all.as_ref()?, self.codex_all_window),
+        };
+        Some(&snapshot.recent[window.recent().index()])
     }
 
     /// Daily mode is meaningful only for multi-day windows. Today is a partial
     /// day; 24h would equal the total itself. The cycle uses its elapsed
     /// seven-day span.
     fn allows_daily(&self, row: UsageRow) -> bool {
-        match row {
-            UsageRow::DeepSeek => {
-                matches!(self.selected, Window::SevenDays | Window::ThirtyDays)
-            }
+        let window = match row {
+            UsageRow::DeepSeek => self.selected,
             UsageRow::CodexAccount => match self.codex_account_window {
-                CodexWindow::Cycle => true,
-                CodexWindow::Recent(window) => {
-                    matches!(window, Window::SevenDays | Window::ThirtyDays)
-                }
+                CodexWindow::Cycle => return true,
+                CodexWindow::Recent(window) => window,
             },
-            UsageRow::CodexAll => {
-                matches!(
-                    self.codex_all_window,
-                    Window::SevenDays | Window::ThirtyDays
-                )
-            }
-        }
+            UsageRow::CodexAll => self.codex_all_window,
+        };
+        window.days() > 1
     }
 
     /// Use the observation's interval, not render time: stale snapshots must
@@ -1118,33 +1063,27 @@ impl UsageState {
         self.codex_all = Some(update.codex_all);
         self.codex_account = Some(update.codex_account);
         self.codex_account_id = update.codex_account_id;
-        self.snapshot = Some(update.spends[self.selected.code() as usize].clone());
         self.spends = Some(update.spends);
+        self.select_deepseek(self.selected);
+    }
+
+    /// The canonical global stop, or `Custom` after independent row clicks.
+    pub fn interval_stop(&self) -> IntervalStop {
+        if self.codex_all.is_none() && self.codex_account.is_none() {
+            return IntervalStop::Rolling(self.selected);
+        }
+        if self.codex_all_window != self.selected {
+            return IntervalStop::Custom;
+        }
+        match self.codex_account_window {
+            CodexWindow::Cycle if self.selected == Window::Today => IntervalStop::Cycle,
+            CodexWindow::Recent(window) if window == self.selected => IntervalStop::Rolling(window),
+            _ => IntervalStop::Custom,
+        }
     }
 
     /// Common rolling window of the visible usage rows. The account cycle and
     /// mixed selections have no shared suffix.
-    /// The canonical global stop, or `Custom` after independent row clicks.
-    pub fn interval_stop(&self) -> IntervalStop {
-        let codex_visible = self.codex_all.is_some() || self.codex_account.is_some();
-        if !codex_visible {
-            return IntervalStop::Rolling(self.selected);
-        }
-        if self.codex_account_window == CodexWindow::Cycle
-            && self.codex_all_window == Window::Today
-            && self.selected == Window::Today
-        {
-            return IntervalStop::Cycle;
-        }
-        if let CodexWindow::Recent(account) = self.codex_account_window
-            && account == self.codex_all_window
-            && account == self.selected
-        {
-            return IntervalStop::Rolling(account);
-        }
-        IntervalStop::Custom
-    }
-
     pub fn shared_window(&self) -> Option<Window> {
         match self.interval_stop() {
             IntervalStop::Rolling(window) => Some(window),
@@ -1173,27 +1112,19 @@ impl UsageState {
         self.codex_all_window = self.codex_all_window.next();
     }
 
-    fn apply_interval(&mut self, stop: IntervalStop) {
-        match stop {
-            IntervalStop::Cycle => {
-                self.codex_account_window = CodexWindow::Cycle;
-                self.codex_all_window = Window::Today;
-                self.select_deepseek(Window::Today);
-            }
-            IntervalStop::Rolling(window) => {
-                self.codex_account_window = CodexWindow::Recent(window);
-                self.codex_all_window = window;
-                self.select_deepseek(window);
-            }
-            IntervalStop::Custom => {}
-        }
-    }
-
     /// Cycle through 本期 (account cycle + both other rows today), 当天, 24h,
     /// 7d, 30d, and back. A custom row combination returns to the 本期 stop.
     pub fn cycle_all(&mut self) {
-        let next = self.interval_stop().next();
-        self.apply_interval(next);
+        self.codex_account_window = match self.interval_stop() {
+            IntervalStop::Custom => CodexWindow::Cycle,
+            IntervalStop::Cycle => CodexWindow::Cycle.next_account(),
+            IntervalStop::Rolling(window) => CodexWindow::Recent(window).next_account(),
+        };
+        self.codex_all_window = match self.codex_account_window {
+            CodexWindow::Cycle => Window::Today,
+            CodexWindow::Recent(window) => window,
+        };
+        self.select_deepseek(self.codex_all_window);
     }
 }
 
@@ -1582,6 +1513,11 @@ mod tests {
             (Window::SevenDays, metering::Recent::SevenDays),
             (Window::ThirtyDays, metering::Recent::ThirtyDays),
         ] {
+            assert_eq!(Window::from_code(ds.code()), ds);
+            assert_eq!(ds.recent(), cx);
+            assert_eq!(cx.label(), ds.label());
+            assert_eq!(cx.seconds(), ds.days() * SECS_PER_DAY);
+            assert_eq!(cx.next(), ds.next().recent());
             assert_eq!(ds.start(now), codex.recent[cx.index()].start);
             assert_eq!(codex.recent[cx.index()].end, now);
         }

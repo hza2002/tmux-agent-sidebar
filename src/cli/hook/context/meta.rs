@@ -212,14 +212,7 @@ mod tests {
         // A subagent fires a hook with `permission_mode: "default"` —
         // this must NOT flip the parent badge from "plan" back to
         // "default".
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         set_agent_meta(pane, &ctx);
 
         assert_eq!(
@@ -234,14 +227,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%LONE_PERM";
 
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "plan",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "plan", &None, &None);
         set_agent_meta(pane, &ctx);
 
         assert_eq!(

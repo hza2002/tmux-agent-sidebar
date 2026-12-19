@@ -2,7 +2,7 @@
 use ratatui::style::{Color, Modifier};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
 use tmux_agent_sidebar::state::AppState;
-use tmux_agent_sidebar::tmux::{AgentType, PaneInfo, PaneStatus, SessionInfo, WorktreeMetadata};
+use tmux_agent_sidebar::tmux::{AgentType, PaneInfo, PaneStatus, WorktreeMetadata};
 use tmux_agent_sidebar::ui;
 
 pub const FIXED_NOW: u64 = 1_700_000_000;
@@ -144,13 +144,42 @@ pub fn make_repo_group(name: &str, panes: Vec<PaneInfo>) -> tmux_agent_sidebar::
     }
 }
 
-/// Build a baseline `AppState` for UI/render tests.
-///
-/// The `_sessions` argument is kept so the call sites can document the
-/// intended pane topology, but the field itself was removed from
-/// `AppState`. Callers that need a populated tree should set
-/// `state.repo_groups` directly (which they already do).
-pub fn make_state(_sessions: Vec<SessionInfo>) -> AppState {
+pub fn make_state_with_groups(groups: Vec<tmux_agent_sidebar::group::RepoGroup>) -> AppState {
+    let mut state = make_state();
+    state.repo_groups = groups;
+    state.rebuild_row_targets();
+    state
+}
+
+pub fn make_activity(
+    timestamp: &str,
+    tool: &str,
+    label: &str,
+) -> tmux_agent_sidebar::activity::ActivityEntry {
+    tmux_agent_sidebar::activity::ActivityEntry {
+        timestamp: timestamp.into(),
+        tool: tool.into(),
+        label: label.into(),
+    }
+}
+
+pub fn make_git_file(
+    status: char,
+    name: &str,
+    additions: usize,
+    deletions: usize,
+) -> tmux_agent_sidebar::git::GitFileEntry {
+    tmux_agent_sidebar::git::GitFileEntry {
+        status,
+        name: name.into(),
+        additions,
+        deletions,
+        path: String::new(),
+    }
+}
+
+/// Build a baseline AppState for UI and state tests.
+pub fn make_state() -> AppState {
     let mut state = AppState::new("%99".into());
     // Freeze the broad UI snapshots. Dedicated running-state snapshots opt
     // back into animation so unrelated visual contracts stay focused.

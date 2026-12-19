@@ -51,25 +51,26 @@ impl StatusFilter {
     /// Parse a tmux-option label into a `StatusFilter`. Unknown values
     /// fall back to `All`.
     pub fn from_label(s: &str) -> Self {
-        match s {
-            "running" => Self::Running,
-            "background" => Self::Background,
-            "waiting" => Self::Waiting,
-            "idle" => Self::Idle,
-            "error" => Self::Error,
-            _ => Self::All,
+        Self::VARIANTS
+            .into_iter()
+            .find(|filter| filter.as_str() == s)
+            .unwrap_or(Self::All)
+    }
+
+    pub(crate) fn status(self) -> Option<crate::tmux::PaneStatus> {
+        use crate::tmux::PaneStatus;
+        match self {
+            Self::All => None,
+            Self::Running => Some(PaneStatus::Running),
+            Self::Background => Some(PaneStatus::Background),
+            Self::Waiting => Some(PaneStatus::Waiting),
+            Self::Idle => Some(PaneStatus::Idle),
+            Self::Error => Some(PaneStatus::Error),
         }
     }
 
     pub fn matches(self, status: &crate::tmux::PaneStatus) -> bool {
-        match self {
-            StatusFilter::All => true,
-            StatusFilter::Running => *status == crate::tmux::PaneStatus::Running,
-            StatusFilter::Background => *status == crate::tmux::PaneStatus::Background,
-            StatusFilter::Waiting => *status == crate::tmux::PaneStatus::Waiting,
-            StatusFilter::Idle => *status == crate::tmux::PaneStatus::Idle,
-            StatusFilter::Error => *status == crate::tmux::PaneStatus::Error,
-        }
+        self.status().is_none_or(|target| target == *status)
     }
 }
 
@@ -146,6 +147,19 @@ impl AppState {
         }
         let all = running + background + waiting + idle + error;
         (all, running, background, waiting, idle, error)
+    }
+
+    /// One display order for header rendering and mouse hit testing.
+    pub(crate) fn filter_counts(&self) -> [(StatusFilter, usize); 6] {
+        let (all, running, background, waiting, idle, error) = self.status_counts();
+        [
+            (StatusFilter::All, all),
+            (StatusFilter::Running, running),
+            (StatusFilter::Background, background),
+            (StatusFilter::Waiting, waiting),
+            (StatusFilter::Idle, idle),
+            (StatusFilter::Error, error),
+        ]
     }
 
     /// Return list of repo names for the popup: ["All", repo1, repo2, ...]
@@ -290,31 +304,12 @@ mod tests {
     // ─── AppState status_counts / repo_names ─────────────────────────
 
     use crate::group::{PaneGitInfo, RepoGroup};
-    use crate::tmux::{AgentType, PaneInfo, PermissionMode, WorktreeMetadata};
+    use crate::tmux::PaneInfo;
 
     fn test_pane(id: &str, status: PaneStatus) -> PaneInfo {
         PaneInfo {
-            pane_id: id.into(),
-            pane_active: false,
             status,
-            attention: false,
-            agent: AgentType::Claude,
-            path: "/tmp".into(),
-            current_command: String::new(),
-            prompt: String::new(),
-            prompt_is_response: false,
-            started_at: None,
-            status_changed_at: None,
-            wait_reason: String::new(),
-            permission_mode: PermissionMode::Default,
-            subagents: vec![],
-            pane_pid: None,
-            worktree: WorktreeMetadata::default(),
-            session_id: None,
-            session_name: String::new(),
-            sidebar_spawned: false,
-            bg_shell_cmd: None,
-            background_tasks: vec![],
+            ..crate::tmux::test_pane(id)
         }
     }
 

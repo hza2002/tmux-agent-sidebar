@@ -279,20 +279,14 @@ pub(in crate::cli::hook) fn on_task_completed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::hook::context::make_ctx;
 
     #[test]
     fn identified_duplicate_prompt_preserves_active_turn_age() {
         let _guard = tmux::test_mock::install();
         let pane = "%PROMPT_CLOCK";
         let session_id = Some("sess".into());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session_id,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session_id);
         tmux::test_mock::set(pane, tmux::PANE_SESSION_ID, "sess");
         tmux::test_mock::set(pane, tmux::PANE_TURN_ID, "turn-1");
         tmux::test_mock::set(pane, tmux::PANE_STATUS, "running");
@@ -322,14 +316,7 @@ mod tests {
     fn on_user_prompt_submit_sets_running_and_stores_prompt() {
         let _guard = tmux::test_mock::install();
         let pane = "%PROMPT";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let exit = on_user_prompt_submit(pane, &ctx, "fix the bug", None);
         assert_eq!(exit, 0);
         assert_eq!(
@@ -352,14 +339,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%PROMPT_CHILD";
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "Explore:child");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         on_user_prompt_submit(pane, &ctx, "child prompt", None);
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_STATUS));
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_PROMPT));
@@ -369,14 +349,7 @@ mod tests {
     fn on_user_prompt_submit_ignores_system_messages() {
         let _guard = tmux::test_mock::install();
         let pane = "%SYS_PROMPT";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         on_user_prompt_submit(
             pane,
             &ctx,
@@ -400,14 +373,7 @@ mod tests {
         let pane = "%PROMPT_CLEAR_WAIT";
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         on_user_prompt_submit(pane, &ctx, "new prompt", None);
         assert!(!tmux::test_mock::contains(pane, tmux::PANE_WAIT_REASON));
         assert_eq!(
@@ -423,14 +389,7 @@ mod tests {
         let pane = "%STOP_BG";
         tmux::test_mock::set(pane, tmux::PANE_BG_CMD, "npm run dev");
         tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "123");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
 
         let exit = on_stop(
             pane,
@@ -461,14 +420,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_IDLE";
         tmux::test_mock::set(pane, tmux::PANE_STARTED_AT, "123");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
 
         on_stop(
             pane,
@@ -502,14 +454,7 @@ mod tests {
             tmux::PANE_SUBAGENTS,
             "general-purpose:sub-1,general-purpose:sub-2",
         );
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
 
         on_stop(
             pane,
@@ -538,14 +483,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%CODEX_TURN_ORDER";
         let session = Some("session-a".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &session);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -574,14 +512,7 @@ mod tests {
     fn duplicate_stop_for_same_turn_is_idempotent() {
         let _guard = tmux::test_mock::install();
         let pane = "%CODEX_DUP_STOP";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -612,14 +543,7 @@ mod tests {
     fn duplicate_legacy_stop_does_not_reopen_parked_response() {
         let _guard = tmux::test_mock::install();
         let pane = "%LEGACY_DUP_STOP";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -645,14 +569,7 @@ mod tests {
     fn prompt_without_turn_id_invalidates_previous_turn_id() {
         let _guard = tmux::test_mock::install();
         let pane = "%MIXED_TURN_IDS";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -677,14 +594,7 @@ mod tests {
     fn stop_without_turn_id_cannot_overwrite_identified_turn() {
         let _guard = tmux::test_mock::install();
         let pane = "%MISSING_STOP_TURN_ID";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "codex",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("codex", "/repo", "default", &None, &None);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -708,14 +618,7 @@ mod tests {
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_AFTER_SESSION_END";
         let session = Some("session-a".to_string());
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &session,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &session);
         let notifications = desktop_notification::DesktopNotificationSettings {
             enabled: false,
             events: Default::default(),
@@ -746,14 +649,7 @@ mod tests {
         tmux::test_mock::set(pane, tmux::PANE_ATTENTION, "notification");
         tmux::test_mock::set(pane, tmux::PANE_WAIT_REASON, "permission");
         tmux::test_mock::set(pane, tmux::PANE_SUBAGENTS, "Explore:child");
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "kimi",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("kimi", "/repo", "default", &None, &None);
         on_interrupt(pane, &ctx, None);
         assert_eq!(
             tmux::test_mock::get(pane, tmux::PANE_STATUS).as_deref(),
@@ -785,14 +681,7 @@ mod tests {
             tmux::PANE_WAIT_REASON,
             tmux::WAIT_REASON_RESPONSE_READY,
         );
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "kimi",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("kimi", "/repo", "default", &None, &None);
         on_interrupt(pane, &ctx, None);
         // A duplicate/late interrupt must not clobber a finished turn.
         assert_eq!(
@@ -805,14 +694,7 @@ mod tests {
     fn on_stop_failure_records_error_wait_reason_and_error_status() {
         let _guard = tmux::test_mock::install();
         let pane = "%STOP_FAIL";
-        let ctx = AgentContext {
-            background_tasks: None,
-            agent: "claude",
-            cwd: "/repo",
-            permission_mode: "default",
-            worktree: &None,
-            session_id: &None,
-        };
+        let ctx = make_ctx("claude", "/repo", "default", &None, &None);
         let exit = on_stop_failure(
             pane,
             &ctx,

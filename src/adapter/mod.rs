@@ -6,7 +6,7 @@ pub(crate) mod dsh;
 pub mod kimi;
 pub mod opencode;
 
-use crate::event::AgentEventKind;
+use crate::event::{AgentEvent, AgentEventKind};
 use crate::tool_name::CanonicalTool;
 
 pub(crate) fn json_str<'a>(val: &'a serde_json::Value, key: &str) -> &'a str {
@@ -78,6 +78,31 @@ pub(crate) fn tool_input_value(input: &serde_json::Value, field: &str) -> serde_
     }
 }
 
+/// Activity events from agents whose hooks always describe the parent tool.
+fn activity_log(
+    input: &serde_json::Value,
+    aliases: &[(&str, CanonicalTool)],
+    arg_aliases: fn(&str) -> &'static [(&'static str, &'static str)],
+) -> Option<AgentEvent> {
+    let raw = json_str(input, "tool_name");
+    if raw.is_empty() {
+        return None;
+    }
+    let tool_name = canonical_tool_name(aliases, raw);
+    let tool_input = alias_keys(
+        tool_input_value(input, "tool_input"),
+        arg_aliases(&tool_name),
+    );
+    Some(AgentEvent::ActivityLog {
+        agent_id: None,
+        tool_name,
+        tool_input,
+        tool_response: json_value_or_null(input, "tool_response"),
+        session_id: optional_str(input, "session_id"),
+        turn_id: optional_str(input, "turn_id"),
+    })
+}
+
 /// Binding between an upstream agent-side hook trigger (as it appears in the
 /// agent's `settings.json`) and the internal `AgentEventKind` the sidebar
 /// produces once the hook fires.
@@ -98,6 +123,14 @@ pub struct HookRegistration {
     pub matcher: Option<&'static str>,
     /// Internal event this registration produces.
     pub kind: AgentEventKind,
+}
+
+const fn hook(trigger: &'static str, kind: AgentEventKind) -> HookRegistration {
+    HookRegistration {
+        trigger,
+        matcher: None,
+        kind,
+    }
 }
 
 /// Every alias target must be a tool the vocabulary can parse back. A variant

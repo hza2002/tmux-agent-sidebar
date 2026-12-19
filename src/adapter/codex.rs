@@ -7,7 +7,7 @@ use serde_json::Value;
 pub(crate) mod identity;
 
 use super::{
-    HookRegistration, alias_keys, canonical_tool_name, json_str, json_value_or_null, optional_str,
+    HookRegistration, alias_keys, canonical_tool_name, hook, json_str, optional_str,
     tool_input_value,
 };
 
@@ -56,26 +56,10 @@ impl CodexAdapter {
             matcher: Some("startup|resume"),
             kind: AgentEventKind::SessionStart,
         },
-        HookRegistration {
-            trigger: "UserPromptSubmit",
-            matcher: None,
-            kind: AgentEventKind::UserPromptSubmit,
-        },
-        HookRegistration {
-            trigger: "Stop",
-            matcher: None,
-            kind: AgentEventKind::Stop,
-        },
-        HookRegistration {
-            trigger: "PermissionRequest",
-            matcher: None,
-            kind: AgentEventKind::PermissionRequest,
-        },
-        HookRegistration {
-            trigger: "PostToolUse",
-            matcher: None,
-            kind: AgentEventKind::ActivityLog,
-        },
+        hook("UserPromptSubmit", AgentEventKind::UserPromptSubmit),
+        hook("Stop", AgentEventKind::Stop),
+        hook("PermissionRequest", AgentEventKind::PermissionRequest),
+        hook("PostToolUse", AgentEventKind::ActivityLog),
     ];
 }
 
@@ -130,25 +114,7 @@ impl EventAdapter for CodexAdapter {
                     turn_id: optional_str(input, "turn_id"),
                 })
             }
-            "activity-log" => {
-                let raw_name = json_str(input, "tool_name");
-                if raw_name.is_empty() {
-                    return None;
-                }
-                let tool_name = canonical_tool_name(TOOL_ALIASES, raw_name);
-                let tool_input = alias_keys(
-                    tool_input_value(input, "tool_input"),
-                    tool_arg_aliases(&tool_name),
-                );
-                Some(AgentEvent::ActivityLog {
-                    agent_id: None,
-                    tool_name,
-                    tool_input,
-                    tool_response: json_value_or_null(input, "tool_response"),
-                    session_id: optional_str(input, "session_id"),
-                    turn_id: optional_str(input, "turn_id"),
-                })
-            }
+            "activity-log" => super::activity_log(input, TOOL_ALIASES, tool_arg_aliases),
             _ => None,
         }
     }

@@ -22,49 +22,28 @@ pub struct StatusIcons {
 
 impl Default for StatusIcons {
     fn default() -> Self {
-        Self {
-            all: "".into(),
-            running: DEFAULT_RUNNING_ICON.into(),
-            background: "".into(),
-            waiting: "".into(),
-            idle: "".into(),
-            ready: "".into(),
-            reviewing: "".into(),
-            error: "".into(),
-            unknown: "".into(),
-            animate_running: true,
-        }
+        Self::from_options(&HashMap::new())
     }
 }
 
 impl StatusIcons {
-    /// Load status icons from tmux @sidebar_icon_* variables, falling back to defaults.
-    pub fn from_options(all_opts: &HashMap<String, String>) -> Self {
-        let mut icons = Self::default();
-
-        let read = |var: &str, fallback: &str| -> String {
-            all_opts
-                .get(var)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| fallback.to_string())
-        };
-
-        icons.all = read(tmux::SIDEBAR_ICON_ALL, &icons.all);
-        let running_override = all_opts
-            .get(tmux::SIDEBAR_ICON_RUNNING)
-            .is_some_and(|value| !value.trim().is_empty());
-        icons.running = read(tmux::SIDEBAR_ICON_RUNNING, &icons.running);
-        icons.animate_running = !running_override;
-        icons.background = read(tmux::SIDEBAR_ICON_BACKGROUND, &icons.background);
-        icons.waiting = read(tmux::SIDEBAR_ICON_WAITING, &icons.waiting);
-        icons.idle = read(tmux::SIDEBAR_ICON_IDLE, &icons.idle);
-        icons.ready = read(tmux::SIDEBAR_ICON_READY, &icons.ready);
-        icons.reviewing = read(tmux::SIDEBAR_ICON_REVIEWING, &icons.reviewing);
-        icons.error = read(tmux::SIDEBAR_ICON_ERROR, &icons.error);
-        icons.unknown = read(tmux::SIDEBAR_ICON_UNKNOWN, &icons.unknown);
-        icons
+    /// Only the built-in running icon animates. Even an explicit override
+    /// equal to the default glyph selects a static icon.
+    pub fn from_options(opts: &HashMap<String, String>) -> Self {
+        let read = |key: &str| opts.get(key).map(|s| s.trim()).filter(|s| !s.is_empty());
+        let running = read(tmux::SIDEBAR_ICON_RUNNING);
+        Self {
+            all: read(tmux::SIDEBAR_ICON_ALL).unwrap_or("").into(),
+            running: running.unwrap_or(DEFAULT_RUNNING_ICON).into(),
+            background: read(tmux::SIDEBAR_ICON_BACKGROUND).unwrap_or("").into(),
+            waiting: read(tmux::SIDEBAR_ICON_WAITING).unwrap_or("").into(),
+            idle: read(tmux::SIDEBAR_ICON_IDLE).unwrap_or("").into(),
+            ready: read(tmux::SIDEBAR_ICON_READY).unwrap_or("").into(),
+            reviewing: read(tmux::SIDEBAR_ICON_REVIEWING).unwrap_or("").into(),
+            error: read(tmux::SIDEBAR_ICON_ERROR).unwrap_or("").into(),
+            unknown: read(tmux::SIDEBAR_ICON_UNKNOWN).unwrap_or("").into(),
+            animate_running: running.is_none(),
+        }
     }
 
     /// Icon used for the "All" filter (not tied to any PaneStatus).
