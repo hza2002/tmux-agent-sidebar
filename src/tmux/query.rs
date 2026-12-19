@@ -1637,3 +1637,171 @@ mod tests {
         assert!(!codex_title_unavailable(&fields.join("|"), Some(&routed_processes())).unavailable);
     }
 }
+
+#[cfg(test)]
+mod property_grouped_panes {
+    use super::*;
+
+    #[test]
+    fn first_session_owns_each_known_pid_and_unknown_pids_stay_separate() {
+        let domain = ["", "0", "101", "102"];
+        for a in domain {
+            for b in domain {
+                for c in domain {
+                    let pids = [a, b, c];
+                    let mut rows = Vec::new();
+                    let mut expected = Vec::new();
+                    for (i, pid) in pids.iter().enumerate() {
+                        let name = format!("group-{i}");
+                        let mut fields = [""; session_line_field::MIN_FIELDS];
+                        fields[session_line_field::SESSION_NAME] = &name;
+                        fields[session_line_field::WINDOW_ID] = "@1";
+                        let pane = &mut fields[session_line_field::PANE_LINE_OFFSET..];
+                        pane[pane_line_field::AGENT] = "claude";
+                        pane[pane_line_field::PANE_PID] = pid;
+                        rows.push(fields.join("|"));
+                        if matches!(*pid, "" | "0") || !pids[..i].contains(pid) {
+                            expected.push(name);
+                        }
+                    }
+                    let sessions = build_session_hierarchy(&rows.join("\n"), None);
+                    let owners: Vec<_> = finalize_sessions(sessions)
+                        .into_iter()
+                        .map(|s| s.session_name)
+                        .collect();
+                    assert_eq!(owners, expected, "pids={pids:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_codex_shell {
+    use super::*;
+
+    #[test]
+    fn executable_identity_controls_shell_fallback_without_process_evidence() {
+        for shell in ["bash", "zsh", "fish", "pwsh", "powershell.exe"] {
+            for prefix in ["", "/usr/local/bin/"] {
+                for suffix in ["", " -l"] {
+                    for name in [shell.to_string(), shell.to_uppercase()] {
+                        let command = format!("{prefix}{name}{suffix}");
+                        let parse = |cmd: &str| {
+                            let mut fields = [""; 22];
+                            fields[3] = "codex";
+                            fields[6] = cmd;
+                            fields[8] = "%test";
+                            parse_pane_line(&fields.join("|")).map(|pane| pane.agent)
+                        };
+                        assert_eq!(parse(&command), None, "{command}");
+                        assert_eq!(
+                            parse(&format!("codex {command}")),
+                            Some(AgentType::Codex),
+                            "{command}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_prompt_brackets {
+    use super::*;
+
+    #[test]
+    fn comparisons_survive_up_to_the_character_limit() {
+        for prefix in ["", "Rust", "比較"] {
+            for repeats in 1..=32 {
+                let prompt = format!("{prefix} {}", "x < y > z ".repeat(repeats));
+                let expected: String = prompt.chars().take(200).collect();
+                assert_eq!(sanitize_prompt(&prompt), expected, "{prompt:?}");
+                for tag in ["task-notification", "system-reminder", "task-status"] {
+                    assert!(sanitize_prompt(&format!("{prompt}<{tag}>")).is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_shell_teardown {
+    use super::super::options::test_mock;
+    use super::*;
+
+    #[test]
+    fn inconclusive_scans_hide_the_row_but_preserve_workflow_state() {
+        let pane = "%UNVERIFIED_PROPERTY";
+        let unrelated = ProcessSnapshot::from_ps_output("101 1 sh sh\n");
+        for agent in ["codex", "opencode"] {
+            for shell in ["zsh", "/bin/sh -l", "fish"] {
+                for pid in ["", "invalid", "100"] {
+                    for snapshot in [None, Some(&unrelated)] {
+                        let _guard = test_mock::install();
+                        test_mock::set(pane, PANE_AGENT, agent);
+                        test_mock::set(pane, PANE_STATUS, "waiting");
+                        let mut fields = vec![String::new(); pane_line_field::MIN_FIELDS];
+                        fields[pane_line_field::PANE_ID] = pane.into();
+                        fields[pane_line_field::AGENT] = agent.into();
+                        fields[pane_line_field::PANE_CURRENT_COMMAND] = shell.into();
+                        fields[pane_line_field::PANE_PID] = pid.into();
+                        let row = parse_pane_fields_with_processes(&fields, snapshot);
+                        let case =
+                            format!("{agent} {shell} pid={pid:?} scan={}", snapshot.is_some());
+                        assert!(row.is_none(), "{case}");
+                        assert_eq!(
+                            test_mock::get(pane, PANE_AGENT).as_deref(),
+                            Some(agent),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            test_mock::get(pane, PANE_STATUS).as_deref(),
+                            Some("waiting"),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_live_shell_agent {
+    use super::super::options::test_mock;
+    use super::*;
+
+    fn parse(fields: &[String], ps: &str) -> Option<PaneInfo> {
+        parse_pane_fields_with_processes(fields, Some(&ProcessSnapshot::from_ps_output(ps)))
+    }
+
+    #[test]
+    fn inserting_shell_wrappers_preserves_live_agent_visibility() {
+        let _guard = test_mock::install();
+        for (agent, expected) in [
+            ("opencode", AgentType::OpenCode),
+            ("codex", AgentType::Codex),
+        ] {
+            for shell in ["zsh", "fish", "bash"] {
+                let mut fields = vec![String::new(); pane_line_field::MIN_FIELDS];
+                fields[pane_line_field::AGENT] = agent.into();
+                fields[pane_line_field::PANE_ID] = "%LIVE_PROPERTY".into();
+                fields[pane_line_field::PANE_CURRENT_COMMAND] = shell.into();
+                fields[pane_line_field::PANE_PID] = "100".into();
+                let mut tree = format!("100 1 {shell} {shell}\n");
+                for parent in 100..=108 {
+                    let pid = parent + 1;
+                    let ps = format!("{tree}{pid} {parent} {agent} /usr/bin/{agent}\n");
+                    assert_eq!(
+                        parse(&fields, &ps).as_ref().map(|pane| &pane.agent),
+                        Some(&expected),
+                        "{ps}"
+                    );
+                    tree.push_str(&format!("{pid} {parent} sh sh -c wrapper\n"));
+                }
+            }
+        }
+    }
+}

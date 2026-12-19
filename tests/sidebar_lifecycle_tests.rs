@@ -977,3 +977,117 @@ fn sidebar_width_config_reload_installs_one_working_observer() {
     });
     fixture.wait_width("35");
 }
+
+#[cfg(test)]
+mod property_cross_session {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    #[test]
+    fn jumping_selects_the_session_before_its_window_and_pane() {
+        // Run the library in a child with an isolated PATH, so no other
+        // test threads can observe or change our command recorder.
+        const MOCK: &str = r#"#!/bin/sh
+case "$5" in
+    '#{session_id}') printf '%s\n' "$SESSION" ;;
+    '#{window_id}') printf '%s\n' "$WINDOW" ;;
+    *) printf '%s %s\n' "$1" "$3" >> commands ;;
+esac
+"#;
+        if let Ok(pane) = std::env::var("SIDEBAR_TEST_JUMP_PANE") {
+            assert_eq!(std::env::var("PATH").unwrap(), ".");
+            assert_eq!(fs::read_to_string("tmux").unwrap(), MOCK);
+            tmux_agent_sidebar::tmux::select_pane(&pane);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tmux");
+        fs::write(&script, MOCK).unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        for session in ["$0", "$12"] {
+            for window in ["@1", "@42"] {
+                for pane in ["%3", "%120"] {
+                    let log = dir.path().join("commands");
+                    fs::write(&log, "").unwrap();
+                    let outcome = Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .current_dir(dir.path())
+                        .env_clear()
+                        .env("PATH", ".")
+                        .env("TMUX_TMPDIR", dir.path())
+                        .env("SIDEBAR_TEST_JUMP_PANE", pane)
+                        .env("SESSION", session)
+                        .env("WINDOW", window)
+                        .output()
+                        .unwrap();
+                    assert!(outcome.status.success(), "{outcome:?}");
+                    assert_eq!(
+                        fs::read_to_string(&log).unwrap(),
+                        format!(
+                            "switch-client {session}\nselect-window {window}\nselect-pane {pane}\n"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_full_height {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    #[test]
+    fn every_width_requests_a_full_window_horizontal_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tmux");
+        // Capture the split request and stop there. Never start a sidebar.
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+case "$*" in
+  display-message*window_zoomed_flag*) echo 0 ;;
+  display-message*window_width*) echo 120 ;;
+  display-message*sidebar_width*) echo "$WIDTH" ;;
+  display-message*pane_id*) echo '%1' ;;
+  list-panes*pane_width*) echo '0 120 %1' ;;
+  list-panes*pane_left*) echo '0 %1' ;;
+  list-panes*) echo '%1|@1||101|0|/dev/tty||' ;;
+  split-window*) shift; printf '%s\n' "$@" > split; exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        for (width, columns) in [("1", "1"), ("35", "35"), ("10%", "12"), ("50%", "60")] {
+            let log = dir.path().join("split");
+            fs::write(&log, "").unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_tmux-agent-sidebar"))
+                .args(["toggle", "@1"])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", ".")
+                .env("HOME", dir.path())
+                .env("TMPDIR", dir.path())
+                .env("TMUX", dir.path().join("unused-socket"))
+                .env("WIDTH", width)
+                .output()
+                .unwrap();
+            let split = fs::read_to_string(log).unwrap();
+            let mut args = split.lines();
+            let flags = args
+                .by_ref()
+                .take_while(|arg| *arg != "-l")
+                .collect::<String>();
+            assert_eq!(args.next(), Some(columns), "{output:?}");
+            assert_eq!(
+                (flags.contains('h'), flags.contains('f')),
+                (true, true),
+                "width={width} flags={flags}"
+            );
+        }
+    }
+}

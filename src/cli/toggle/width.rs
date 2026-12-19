@@ -578,4 +578,35 @@ mod tests {
         assert!(observe(&tmux, "@1").is_err());
         assert!(tmux.repairs.borrow().is_empty());
     }
+
+    #[test]
+    fn property_unzoom_before_repair_matches_an_unzoomed_resize() {
+        // The snapshot sees zoom. By the time the command queue runs, zoom
+        // is off and there may be no further callback to finish the repair.
+        struct Unzoom(FixtureTmux);
+        impl TmuxClient for Unzoom {
+            fn run(&self, args: &[&str]) -> Option<String> {
+                if args[0] == "display-message" && args[4].contains(STATE_OPTION) {
+                    let (w, h) = self.0.dimensions;
+                    return Some(format!("{w}|{h}|1|{}", self.0.state.borrow()));
+                }
+                self.0.run(args)
+            }
+        }
+        for width in [120, 200, 240] {
+            for height in [40, 50, 60] {
+                let dimensions = (width, height);
+                let fixture = || FixtureTmux {
+                    dimensions,
+                    ..FixtureTmux::default()
+                };
+                let baseline = fixture();
+                let race = Unzoom(fixture());
+                observe(&baseline, "@1").unwrap();
+                observe(&race, "@1").unwrap();
+                assert_eq!(race.0.widths, baseline.widths, "{dimensions:?}");
+                assert_eq!(race.0.state, baseline.state, "{dimensions:?}");
+            }
+        }
+    }
 }
