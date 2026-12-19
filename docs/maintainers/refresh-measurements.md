@@ -1,7 +1,7 @@
 # Measuring the staged refresh
 
 See the [decision and rollback table](../decisions/2026-12-19-refresh-snapshot.md).
-Keep the default at `legacy` until the real-server checks pass. The intended
+Keep the default at `legacy` until the promotion checks pass. The intended
 steady state has one observation per tick, explicit validation before
 effects, and a deterministic projection from repository facts to rows.
 The first three stages cut repeated work. They leave the scheduling and
@@ -73,7 +73,7 @@ probe. The guarded review writes are unchanged.
 
 ### Verification boundary
 
-The macOS sandbox blocked Unix socket creation even in private temporary
+The initial macOS sandbox blocked Unix socket creation even in private temporary
 directories. At `a8f07b0` and after the changes, `./scripts/verify.sh full`
 passed formatting and strict Clippy, then stopped on the same eight Codex
 control and two usage relay tests. A separate isolated `cargo test --no-fail-fast`
@@ -89,9 +89,18 @@ test-only change checks just before and at timeout, then checks disposal
 and retry cancellation with Node's test clock. Three consecutive runs
 passed all 15 Node cases on v24.14.0.
 
-No stage is cleared for default promotion. The private real-tmux suites and
-macOS callback smoke remain unverified. Re-run the full verifier with socket
-access. In a private server compare each mode with legacy for shell focus,
-sidebar focus, window switches, linked windows, rapid focus changes during
-a slow scan and ready → reviewing → parked transitions. Check both rendered
-selection and durable wait reasons. Keep the preceding mode if any differ.
+With private sockets available, the full verifier passed on the baseline
+(2,020 tests), the refresh branch (2,027) and the integrated tree (2,089).
+These counts include the separate real-tmux suites. The macOS callback
+smoke and release build also passed. Concurrent builds caused intermittent
+routing deadline failures on the baseline and branches. The successful
+runs used stock tmux 3.8a and a short PATH without changing deadlines.
+
+An additional private-server check compared all four modes on stock tmux
+3.8a and the local 3.8 fork. Shell and sidebar focus, inactive windows,
+paths containing spaces and pipes, and ready → reviewing → parked
+transitions agreed. Linked windows exercised the targeted focus fallback.
+The check used synthetic process output. Before default promotion, repeat
+with live process evidence on Linux and macOS, including rapid focus
+changes during a slow scan. Compare rendered selection and durable wait
+reasons. Keep the preceding mode if any differ.
