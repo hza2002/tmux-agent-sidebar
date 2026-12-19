@@ -534,6 +534,41 @@ fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String>
     Ok(complete || checkpoint.offset >= current.4)
 }
 
+// Keep only the last aggregate, before live_snapshot overlays ephemeral quota.
+// The publication revision covers local writes. data_version also catches
+// external commits from writers that predate the revision protocol.
+struct CachedSnapshot {
+    publication: (bool, i64),
+    data_version: i64,
+    update: Update,
+}
+
+impl CachedSnapshot {
+    fn covers(
+        &self,
+        store: &store::Store,
+        current: &metering::Snapshot,
+        account: Option<&str>,
+    ) -> Result<bool, String> {
+        let old = &self.update.codex_all;
+        if self.update.codex_account_id.as_deref() != account
+            || old.cycle_end != current.cycle_end
+            || old.cycle.is_some() != current.cycle.is_some()
+            || store.crossed_events(old.observed_at, current.observed_at)?
+        {
+            return Ok(false);
+        }
+        // Both providers use the same four lower bounds. A live cycle has
+        // a fixed start determined by cycle_end.
+        for (before, after) in old.recent.iter().zip(&current.recent) {
+            if store.crossed_events(before.start, after.start)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn snapshot(
     store: &store::Store,
     now: i64,
@@ -546,6 +581,30 @@ fn snapshot(
     let incomplete = health.notice.is_some() || health.importing;
     let mut codex_all = metering::empty_snapshot(now, cycle, incomplete);
     let mut codex_account = metering::empty_snapshot(now, cycle, incomplete);
+    let publication = store.publication_version()?;
+    let data_version = store.data_version()?;
+    if let Some(cached) = store.snapshot.borrow().as_ref()
+        && cached.publication == publication
+        && cached.data_version == data_version
+        && cached.covers(store, &codex_all, account)?
+        // A writer can retire an event between the version and boundary reads.
+        && store.data_version()? == data_version
+    {
+        let mut update = cached.update.clone();
+        update.history = health;
+        for view in [&mut update.codex_all, &mut update.codex_account] {
+            view.observed_at = now;
+            view.incomplete = incomplete;
+            for (summary, bounds) in view.recent.iter_mut().zip(&codex_all.recent) {
+                summary.start = bounds.start;
+                summary.end = now;
+            }
+            if let Some(summary) = &mut view.cycle {
+                summary.end = now;
+            }
+        }
+        return Ok(update);
+    }
     let windows = Window::ALL.map(|w| (w.code() as usize, w.start(now)));
     let start = windows
         .iter()
@@ -572,7 +631,7 @@ fn snapshot(
     for (s, cost) in spends.iter_mut().zip(costs) {
         s.cost_cny = cost as f64 / 1_000_000_000_000.0;
     }
-    Ok(Update {
+    let update = Update {
         history: health,
         spends,
         codex_all,
@@ -580,7 +639,13 @@ fn snapshot(
         codex_account_id: account.map(str::to_owned),
         codex_observed_at: 0,
         codex_quota: Vec::new(),
-    })
+    };
+    store.snapshot.replace(Some(CachedSnapshot {
+        publication,
+        data_version,
+        update: update.clone(),
+    }));
+    Ok(update)
 }
 
 fn live_snapshot(

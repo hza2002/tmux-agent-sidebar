@@ -1296,6 +1296,7 @@ pub(super) struct Store {
     connection: Connection,
     path: PathBuf,
     _lock: Option<CollectorLock>,
+    pub(super) snapshot: std::cell::RefCell<Option<super::CachedSnapshot>>,
 }
 
 /// Stable FNV-1a is a lookup accelerator only. Equality always compares the
@@ -1474,6 +1475,7 @@ impl Store {
             connection,
             path: path.to_path_buf(),
             _lock: Some(lock),
+            snapshot: Default::default(),
         };
         if version == 1 {
             // v2 extends serialized records. Existing rows and checkpoints are
@@ -1511,6 +1513,7 @@ impl Store {
             connection,
             path: path.to_path_buf(),
             _lock: None,
+            snapshot: Default::default(),
         })
     }
 
@@ -2128,6 +2131,21 @@ impl Store {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM events WHERE ts=?1)",
                 [second],
+                |row| row.get(0),
+            )
+            .map_err(sql)
+    }
+
+    /// An event on the old boundary changes membership. One exactly on the
+    /// new boundary does not. Recompute conservatively if time moved backwards.
+    pub(super) fn crossed_events(&self, old: i64, new: i64) -> Result<bool> {
+        if new <= old {
+            return Ok(new < old);
+        }
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE ts>=?1 AND ts<?2)",
+                [old, new],
                 |row| row.get(0),
             )
             .map_err(sql)
