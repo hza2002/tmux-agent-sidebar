@@ -2,7 +2,7 @@
 //! existing history collector is the only SQLite writer. No credentials or
 //! transcript contents are retained, and missing evidence never guesses identity.
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,18 @@ pub(crate) struct Observation {
     pub turn: String,
     pub observed_at: u64,
     pub runtime: String,
+    // The publisher always writes this field. Missing evidence must not be
+    // decoded as an explicit daemon sign-out.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub account: Option<String>,
+}
+
+pub(super) fn valid_turn(turn: &str) -> bool {
+    !turn.is_empty() && turn.len() <= 256 && !turn.chars().any(char::is_control)
+}
+
+pub(super) fn valid_account(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
 }
 
 impl Observation {
@@ -28,16 +39,12 @@ impl Observation {
 
     pub(crate) fn valid(&self) -> bool {
         crate::adapter::codex::identity::canonical_uuid(&self.session)
-            && !self.turn.is_empty()
-            && self.turn.len() <= 256
-            && !self.turn.chars().any(char::is_control)
+            && valid_turn(&self.turn)
             && matches!(self.runtime.as_str(), "daemon" | "embedded" | "conflict")
-            && self.account.as_ref().is_none_or(|id| {
-                self.runtime == "daemon"
-                    && !id.is_empty()
-                    && id.len() <= 256
-                    && !id.chars().any(char::is_control)
-            })
+            && self
+                .account
+                .as_ref()
+                .is_none_or(|id| self.runtime == "daemon" && valid_account(id))
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
@@ -51,6 +58,21 @@ impl Observation {
 
 pub(crate) fn spool(database: &Path) -> PathBuf {
     database.with_extension("attribution")
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "attribution spool must be a real directory",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn entries(directory: &Path) -> io::Result<fs::ReadDir> {
+    check_directory(directory)?;
+    fs::read_dir(directory)
 }
 
 pub(crate) fn publish(observation: &Observation) -> Result<(), String> {
@@ -73,10 +95,7 @@ fn publish_at(directory: &Path, observation: &Observation) -> Result<(), String>
             }
         })
         .map_err(|e| e.to_string())?;
-    let metadata = fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("attribution spool must be a real directory".into());
-    }
+    check_directory(directory).map_err(|e| e.to_string())?;
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     let name = format!("{}-{}", std::process::id(), crate::time::now_epoch_millis());
     let pending = directory.join(format!("{name}.pending"));
@@ -103,26 +122,24 @@ fn publish_at(directory: &Path, observation: &Observation) -> Result<(), String>
     result
 }
 
-pub(crate) fn read(path: &Path) -> Result<Observation, String> {
+pub(crate) fn read(path: &Path) -> io::Result<Observation> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("runtime observation is not a regular file".into());
+        .open(path)?;
+    let invalid = |reason| io::Error::new(ErrorKind::InvalidData, reason);
+    if !file.metadata()?.is_file() {
+        return Err(invalid("runtime observation is not a regular file"));
     }
     let mut bytes = Vec::new();
-    file.take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    file.take(4097).read_to_end(&mut bytes)?;
     if bytes.len() > 4096 {
-        return Err("runtime observation exceeds size limit".into());
+        return Err(invalid("runtime observation exceeds size limit"));
     }
     let value: Observation =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid runtime observation".to_string())?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid runtime observation"))?;
     if !value.valid() {
-        return Err("invalid runtime observation identity".into());
+        return Err(invalid("invalid runtime observation identity"));
     }
     Ok(value)
 }

@@ -323,9 +323,22 @@ pub(crate) fn account_id(path: &Path, deadline: Instant) -> Result<Option<String
         json!({"refreshToken":false}),
         &mut 0,
     )?;
-    let account = parse_account(&result);
     let _ = socket.close(None);
-    Ok(account)
+    checked_account(&result).map_err(|e| e.to_string())
+}
+
+/// Only an explicit sign-out or API key proves there is no official account.
+/// Unrecognized responses must not invalidate an earlier observation.
+fn checked_account(result: &Value) -> Result<Option<String>, ControlError> {
+    if result.get("account") == Some(&Value::Null)
+        || matches!(
+            result.pointer("/account/type").and_then(Value::as_str),
+            Some("apiKey" | "apikey")
+        )
+    {
+        return Ok(None);
+    }
+    parse_account(result).map(Some).ok_or(ControlError::Data)
 }
 
 /// Fetch through the running daemon, keeping identity and quota on one connection.
@@ -343,19 +356,9 @@ pub(crate) fn scoped_rate_limits(
         json!({"refreshToken":false}),
         &mut unsolicited,
     )?;
-    let Some(account) = parse_account(&before) else {
+    let Some(account) = checked_account(&before)? else {
         let _ = socket.close(None);
-        // Only an explicit sign-out or API-key login is unavailable. Unknown
-        // schemas must not hide the last usable official quota snapshot.
-        return if before.get("account") == Some(&Value::Null)
-            || matches!(
-                before.pointer("/account/type").and_then(Value::as_str),
-                Some("apiKey" | "apikey")
-            ) {
-            Ok(None)
-        } else {
-            Err(ControlError::Data)
-        };
+        return Ok(None);
     };
     let quota = request_detailed(
         &mut socket,
@@ -426,6 +429,26 @@ mod tests {
     use std::thread;
 
     const ID: &str = "01a12ada-edfc-75a3-a451-d6312dd93d6d";
+
+    #[test]
+    fn account_read_distinguishes_no_login_from_unusable_evidence() {
+        assert_eq!(checked_account(&quota_account("a")), Ok(Some("a".into())));
+        for result in [
+            json!({"account": null}),
+            json!({"account": {"type": "apiKey"}}),
+            json!({"account": {"type": "apikey"}}),
+        ] {
+            assert_eq!(checked_account(&result), Ok(None));
+        }
+        for result in [
+            json!({}),
+            json!({"account": {"type": "unknown"}}),
+            json!({"account": {"type": "chatgpt"}, "requiresOpenaiAuth": true}),
+            quota_account(""),
+        ] {
+            assert_eq!(checked_account(&result), Err(ControlError::Data));
+        }
+    }
 
     #[test]
     fn account_observation_requires_explicit_chatgpt_routing() {

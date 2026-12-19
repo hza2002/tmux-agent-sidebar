@@ -1,5 +1,9 @@
 # Decision: Mixed Codex routing and runtime account observations
 
+The [usage provenance decision](2026-12-20-usage-provenance.md) updates the
+missing-observation rule for spawned requests with exact root-turn evidence.
+The original quota and direct observation requirements remain in force.
+
 ## Context
 
 A scoped hook can originate in either the shared app-server or an embedded TUI.

@@ -12,12 +12,53 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod confirmations;
+mod projection;
+mod upgrade;
+use confirmations::Confirmations;
+use projection::{Gap, Projection, ProjectionStats};
+
 use super::evidence::{self, Evidence};
 use crate::usage::{DshMeta, Family, Record, RecordId, Tokens, metering};
 
 const APPLICATION_ID: i64 = 0x5441_5355;
 const SCHEMA_VERSION: i64 = 2;
 const NORMALIZER_VERSION: &str = "1";
+
+const PENDING_RESPONSES: &str = "
+    SELECT pending.total, o.source_path, json_extract(o.evidence,'$.offset'),
+           json_extract(o.evidence,'$.session'), json_extract(o.evidence,'$.response')
+    FROM (
+        SELECT id, count(*) OVER () AS total, observed_at
+        FROM observations r
+        WHERE json_extract(r.evidence,'$.kind')='token_usage_record'
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.event_key=r.event_key OR e.event_key=r.related_key)
+          AND NOT EXISTS (
+              WITH RECURSIVE linked(k) AS (
+                  SELECT r.event_key
+                  UNION
+                  SELECT a.related_key FROM linked l JOIN observations a ON a.event_key=l.k
+                  WHERE a.related_key IS NOT NULL
+                  UNION
+                  SELECT a.event_key FROM linked l JOIN observations a ON a.related_key=l.k
+              )
+              SELECT 1 FROM linked l JOIN events e ON e.event_key=l.k
+          )
+        ORDER BY observed_at, id LIMIT 20
+    ) pending JOIN observations o ON o.id=pending.id
+    ORDER BY pending.observed_at,pending.id";
+
+const UNRESOLVED_PARENTS: &str = "
+    SELECT count(*) FROM observations o
+    WHERE json_extract(o.evidence,'$.kind')='token_count'
+      AND json_extract(o.evidence,'$.parent_session') IS NOT NULL
+      AND json_extract(o.related_key,'$[1]')=json_extract(o.evidence,'$.parent_session')
+      AND NOT EXISTS (
+          SELECT 1 FROM observations parent WHERE parent.event_key=o.related_key OR
+          (parent.related_key=o.related_key
+           AND json_extract(parent.evidence,'$.session')=json_extract(o.evidence,'$.parent_session')
+           AND json_extract(parent.evidence,'$.parent_session') IS NOT json_extract(o.evidence,'$.parent_session'))
+      )";
 
 /// Aggregation reads countable fields only. The ledger has already resolved
 /// identity; decoding its large cumulative identity again creates avoidable
@@ -44,7 +85,16 @@ pub(super) struct FileCheckpoint {
     pub prefix_hash: u64,
     pub boundary_hash: u64,
     pub extractor_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_start: Option<super::exec_start::Start>,
 }
+
+#[cfg(test)]
+mod claude_copy_tests;
+#[cfg(test)]
+mod spawn_tests;
+#[cfg(test)]
+mod status_tests;
 
 #[cfg(test)]
 mod tests {
@@ -164,7 +214,7 @@ mod tests {
         );
     }
 
-    fn checkpoint(offset: u64) -> FileCheckpoint {
+    pub(super) fn checkpoint(offset: u64) -> FileCheckpoint {
         FileCheckpoint {
             stamp: (1, 2, 3, 4, offset),
             generation: 1,
@@ -174,6 +224,7 @@ mod tests {
             prefix_hash: 0,
             boundary_hash: 0,
             extractor_version: 1,
+            codex_start: None,
         }
     }
 
@@ -1175,8 +1226,6 @@ mod tests {
         let fixture = serde_json::to_string(&sample).unwrap();
         store.connection.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?1) INSERT INTO observations(event_key,canonical,canonical_hash,evidence,source_path,source_offset,observed_at,related_key) SELECT 'event-'||n,'facts-'||n,n,json_set(?2,'$.kind',CASE WHEN n%20=0 THEN 'token_usage_record' ELSE 'token_count' END,'$.parent_session',CASE WHEN n%20=1 THEN 'parent' ELSE NULL END),'/synthetic',n,0,CASE WHEN n%20=1 THEN json_array('codex_count','parent','turn',0,n) ELSE NULL END FROM seq",params![count as i64,fixture]).unwrap();
         store.connection.execute("INSERT INTO events(event_key,ts,record,observation_id,preference) SELECT event_key,0,'{}',id,0 FROM observations WHERE id%20<>0",[]).unwrap();
-        let pending_sql = "SELECT COUNT(*) FROM observations o WHERE json_extract(o.evidence,'$.kind')='token_usage_record' AND NOT EXISTS(SELECT 1 FROM events e WHERE e.event_key=o.event_key OR e.event_key=o.related_key)";
-        let parent_sql = "SELECT COUNT(*) FROM observations o WHERE json_extract(o.evidence,'$.kind')='token_count' AND json_extract(o.evidence,'$.parent_session') IS NOT NULL AND json_extract(o.related_key,'$[1]')=json_extract(o.evidence,'$.parent_session') AND NOT EXISTS(SELECT 1 FROM observations parent WHERE parent.event_key=o.related_key OR (parent.related_key=o.related_key AND json_extract(parent.evidence,'$.session')=json_extract(o.evidence,'$.parent_session')))";
         let plan = |sql: &str| {
             let mut statement = store
                 .connection
@@ -1188,8 +1237,8 @@ mod tests {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .unwrap()
         };
-        let pending_plan = plan(pending_sql);
-        let parent_plan = plan(parent_sql);
+        let pending_plan = plan(PENDING_RESPONSES);
+        let parent_plan = plan(UNRESOLVED_PARENTS);
         assert!(
             pending_plan
                 .iter()
@@ -1292,7 +1341,20 @@ impl Drop for CollectorLock {
     }
 }
 
+struct DeferredObservation {
+    stamp: Option<super::schedule::Stamp>,
+    retry_at: u64,
+}
+
+#[derive(Default)]
+struct SpoolState {
+    available: Option<bool>,
+    deferred: BTreeMap<PathBuf, DeferredObservation>,
+}
+
 pub(super) struct Store {
+    confirmations: Confirmations,
+    spool: std::cell::RefCell<SpoolState>,
     connection: Connection,
     path: PathBuf,
     _lock: Option<CollectorLock>,
@@ -1474,6 +1536,8 @@ impl Store {
         let store = Self {
             connection,
             path: path.to_path_buf(),
+            confirmations: Confirmations::load(path),
+            spool: Default::default(),
             _lock: Some(lock),
             snapshot: Default::default(),
         };
@@ -1497,7 +1561,7 @@ impl Store {
                 "UPDATE issues SET resolved=1 WHERE resolved=0 AND category='metering' AND message=?1",
                 [super::dsh_event::MISSING_USAGE],
             ).map_err(sql)?;
-            Ok(())
+            Self::repair_provenance(tx)
         })?;
         Ok(store)
     }
@@ -1512,6 +1576,8 @@ impl Store {
         Ok(Self {
             connection,
             path: path.to_path_buf(),
+            confirmations: Confirmations::load(path),
+            spool: Default::default(),
             _lock: None,
             snapshot: Default::default(),
         })
@@ -1663,6 +1729,26 @@ impl Store {
         if current != expected {
             return Err("usage checkpoint changed; batch was not applied".into());
         }
+        if let Some(super::exec_start::Start::Exec {
+            session,
+            turn,
+            account,
+        }) = &checkpoint.codex_start
+        {
+            // One session has one initial execution. Conflicting starts revoke
+            // the inference permanently, irrespective of replay order.
+            transaction
+                .execute(
+                    "INSERT INTO metadata(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value='null'
+                 WHERE metadata.value<>excluded.value AND metadata.value<>'null'",
+                    params![
+                        format!("codex_exec:{session}"),
+                        json!([turn, account]).to_string()
+                    ],
+                )
+                .map_err(sql)?;
+        }
         if let Some((session, cut)) = inherited_cut {
             Self::exclude_inherited(&transaction, session, cut)?;
         }
@@ -1675,6 +1761,33 @@ impl Store {
                 )
                 .map_err(sql)?;
         }
+        Self::apply_evidence(&transaction, &path, evidence, checkpoint.offset, now)?;
+        for issue in issues {
+            Self::issue_on(&transaction, issue, now)?;
+        }
+        if transaction.total_changes() != before {
+            Self::advance_publication(&transaction)?;
+        }
+        #[cfg(test)]
+        if std::env::var_os("TAS_USAGE_TEST_CRASH_BEFORE_CURSOR").is_some() {
+            // Test only: force dirty pages into WAL, then kill the process
+            // without running Rust destructors or SQLite rollback.
+            transaction.cache_flush().map_err(sql)?;
+            unsafe { libc::_exit(86) };
+        }
+        let encoded = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
+        transaction.execute("INSERT INTO source_files(path,generation,offset,checkpoint) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,checkpoint=excluded.checkpoint", params![path.as_ref(),generation,offset,encoded]).map_err(sql)?;
+        transaction.execute("INSERT INTO metadata(key,value) VALUES('last_success',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [now.to_string()]).map_err(sql)?;
+        transaction.commit().map_err(sql)
+    }
+
+    fn apply_evidence(
+        transaction: &Connection,
+        path: &str,
+        evidence: &[Evidence],
+        batch_offset: u64,
+        now: i64,
+    ) -> Result<()> {
         let mut affected = std::collections::BTreeSet::new();
         let mut revision_keys = std::collections::HashSet::new();
         // A DSH batch belongs to exactly one session file.
@@ -1703,26 +1816,46 @@ impl Store {
             }
             let mut related_key = item.related_key.clone();
             let hash = canonical_hash(&item.canonical);
-            let existing: Option<i64> = transaction
+            // A repeated observation may now prove a count/response link.
+            // Reuse either orientation of the same edge, or fill an empty
+            // endpoint. A different proven pair needs its own observation
+            // when both endpoints are occupied. Never erase an existing link.
+            // A source revision links to its predecessor in the column, but
+            // retains the original pair in its encoded evidence on replay.
+            let existing: Option<(i64, String)> = transaction
                 .query_row(
-                    "SELECT id FROM observations WHERE canonical_hash=?1 AND canonical=?2",
-                    params![hash, item.canonical],
-                    |row| row.get(0),
+                    "SELECT id,event_key FROM observations
+                     WHERE canonical_hash=?1 AND canonical=?2 AND (
+                        ?4 IS NULL OR
+                        (event_key=?3 AND (related_key IS NULL OR related_key IN (event_key,?4)
+                            OR json_extract(evidence,'$.related_key')=?4)) OR
+                        (event_key=?4 AND (related_key IS NULL OR related_key IN (event_key,?3)))
+                     ) LIMIT 1",
+                    params![hash, item.canonical, item.key, item.related_key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(sql)?;
-            if let Some(id) = existing {
-                if let Some(related_key) = &item.related_key {
-                    transaction.execute("UPDATE observations SET related_key=?2 WHERE id=?1 AND related_key IS NULL",params![id,related_key]).map_err(sql)?;
+            if let Some((id, stored_key)) = existing {
+                if let Some(link) = &item.related_key {
+                    let opposite = if stored_key == *link { &item.key } else { link };
+                    transaction
+                        .execute(
+                            "UPDATE observations SET related_key=?2 WHERE id=?1
+                         AND event_key<>?2 AND (related_key IS NULL OR related_key=event_key)",
+                            params![id, opposite],
+                        )
+                        .map_err(sql)?;
                 }
             } else {
                 let source_offset =
                     i64::try_from(item.offset).map_err(|_| "source offset exceeds SQLite range")?;
-                let mut candidates=transaction.prepare("SELECT event_key,evidence FROM observations WHERE source_path=?1 AND source_offset=?2 AND event_key<>?3 ORDER BY id").map_err(sql)?;
+                let mut candidates=transaction.prepare("SELECT event_key,evidence FROM observations WHERE source_path=?1 AND source_offset=?2 AND event_key<>?3 AND canonical<>?4 ORDER BY id").map_err(sql)?;
                 let rows = candidates
-                    .query_map(params![path.as_ref(), source_offset, item.key], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
+                    .query_map(
+                        params![path, source_offset, item.key, item.canonical],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )
                     .map_err(sql)?;
                 for row in rows {
                     let (prior_key, raw) = row.map_err(sql)?;
@@ -1731,7 +1864,7 @@ impl Store {
                     if same_source_locator(&prior, item) {
                         related_key = Some(prior_key);
                         revision_keys.insert(item.key.clone());
-                        Self::issue_on(&transaction,&StoreIssue{category:"source_revision".into(),message:"metering identity changed at the same source location; prior usage retained".into(),path:Some(path.to_string()),offset:Some(item.offset)},now)?;
+                        Self::issue_on(transaction,&StoreIssue{category:"source_revision".into(),message:"metering identity changed at the same source location; prior usage retained".into(),path:Some(path.to_string()),offset:Some(item.offset)},now)?;
                         break;
                     }
                 }
@@ -1741,7 +1874,7 @@ impl Store {
                     .ok_or("metering evidence is not an object")?
                     .remove("canonical");
                 let encoded = serde_json::to_string(&encoded).map_err(|e| e.to_string())?;
-                transaction.execute("INSERT INTO observations(event_key,canonical,canonical_hash,evidence,source_path,source_offset,observed_at,related_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![item.key,item.canonical,hash,encoded,path.as_ref(),source_offset,now,related_key]).map_err(sql)?;
+                transaction.execute("INSERT INTO observations(event_key,canonical,canonical_hash,evidence,source_path,source_offset,observed_at,related_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![item.key,item.canonical,hash,encoded,path,source_offset,now,related_key]).map_err(sql)?;
             }
             affected.insert(item.key.clone());
             if let Some(key) = &related_key {
@@ -1753,7 +1886,7 @@ impl Store {
                 && !(item.source == "dsh" && message == super::dsh_event::MISSING_USAGE)
             {
                 Self::issue_on(
-                    &transaction,
+                    transaction,
                     &StoreIssue {
                         category: "metering".into(),
                         message: message.clone(),
@@ -1770,6 +1903,7 @@ impl Store {
                 continue;
             }
             let mut group = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             let mut keys = std::collections::BTreeSet::from([key]);
             let mut loaded = std::collections::HashSet::new();
             loop {
@@ -1796,7 +1930,7 @@ impl Store {
                         .map_err(sql)?;
                     for row in rows {
                         let (id, canonical, raw, related_key) = row.map_err(sql)?;
-                        if group.iter().any(|(existing, _)| *existing == id) {
+                        if !seen.insert(id) {
                             continue;
                         }
                         let mut value: Value = serde_json::from_str(&raw)
@@ -1835,12 +1969,12 @@ impl Store {
             if selection.issue.is_some() || keys.iter().any(|key| revision_keys.contains(key)) {
                 if let Some(message) = &selection.issue {
                     Self::issue_on(
-                        &transaction,
+                        transaction,
                         &StoreIssue {
                             category: "conflict".into(),
                             message: message.clone(),
                             path: Some(path.to_string()),
-                            offset: Some(checkpoint.offset),
+                            offset: Some(batch_offset),
                         },
                         now,
                     )?;
@@ -1860,7 +1994,7 @@ impl Store {
                     }
                 }
                 existing.sort();
-                if let Some((_, survivor)) = existing.first() {
+                if let Some((id, survivor)) = existing.first() {
                     // New evidence can prove that separately accepted keys are
                     // aliases. Preserve the earliest accepted decision while
                     // ensuring their unresolved conflict is still counted once.
@@ -1870,6 +2004,9 @@ impl Store {
                                 .execute("DELETE FROM events WHERE event_key=?1", [key])
                                 .map_err(sql)?;
                         }
+                    }
+                    if let Some((_, item)) = group.iter().find(|(row, _)| row == id) {
+                        projection::resolve_turn(transaction, survivor, item, &items)?;
                     }
                     continue;
                 }
@@ -1885,25 +2022,10 @@ impl Store {
                         .map_err(sql)?;
                 }
                 transaction.execute("INSERT INTO events(event_key,ts,record,observation_id,preference) VALUES(?1,?2,?3,?4,?5)",params![selection.key,record.ts,encoded_record,observation,item.preference]).map_err(sql)?;
+                projection::resolve_turn(transaction, &selection.key, item, &items)?;
             }
         }
-        for issue in issues {
-            Self::issue_on(&transaction, issue, now)?;
-        }
-        if transaction.total_changes() != before {
-            Self::advance_publication(&transaction)?;
-        }
-        #[cfg(test)]
-        if std::env::var_os("TAS_USAGE_TEST_CRASH_BEFORE_CURSOR").is_some() {
-            // Test only: force dirty pages into WAL, then kill the process
-            // without running Rust destructors or SQLite rollback.
-            transaction.cache_flush().map_err(sql)?;
-            unsafe { libc::_exit(86) };
-        }
-        let encoded = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
-        transaction.execute("INSERT INTO source_files(path,generation,offset,checkpoint) VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET generation=excluded.generation,offset=excluded.offset,checkpoint=excluded.checkpoint", params![path.as_ref(),generation,offset,encoded]).map_err(sql)?;
-        transaction.execute("INSERT INTO metadata(key,value) VALUES('last_success',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [now.to_string()]).map_err(sql)?;
-        transaction.commit().map_err(sql)
+        Ok(())
     }
 
     fn issue_on(connection: &Connection, issue: &StoreIssue, now: i64) -> Result<()> {
@@ -2005,17 +2127,39 @@ impl Store {
         })
     }
 
-    pub(super) fn pending_response_count(&self) -> Result<u64> {
-        self.connection.query_row("SELECT COUNT(*) FROM observations o WHERE json_extract(o.evidence,'$.kind')='token_usage_record' AND NOT EXISTS(SELECT 1 FROM events e WHERE e.event_key=o.event_key OR e.event_key=o.related_key)",[],|row|row.get::<_,i64>(0)).map(|count|count as u64).map_err(sql)
-    }
-
     pub(super) fn unresolved_parent_count(&self) -> Result<u64> {
-        self.connection.query_row("SELECT COUNT(*) FROM observations o WHERE json_extract(o.evidence,'$.kind')='token_count' AND json_extract(o.evidence,'$.parent_session') IS NOT NULL AND json_extract(o.related_key,'$[1]')=json_extract(o.evidence,'$.parent_session') AND NOT EXISTS(SELECT 1 FROM observations parent WHERE parent.event_key=o.related_key OR (parent.related_key=o.related_key AND json_extract(parent.evidence,'$.session')=json_extract(o.evidence,'$.parent_session')))",[],|row|row.get::<_,i64>(0)).map(|count|count as u64).map_err(sql)
+        self.connection
+            .query_row(UNRESOLVED_PARENTS, [], |row| row.get::<_, i64>(0))
+            .map(|n| n as u64)
+            .map_err(sql)
     }
 
-    pub(super) fn pending_responses(&self) -> Result<Vec<Value>> {
-        let mut statement=self.connection.prepare("SELECT source_path,json_extract(evidence,'$.offset'),json_extract(evidence,'$.session'),json_extract(evidence,'$.response') FROM observations o WHERE json_extract(o.evidence,'$.kind')='token_usage_record' AND NOT EXISTS(SELECT 1 FROM events e WHERE e.event_key=o.event_key OR e.event_key=o.related_key) ORDER BY observed_at,id LIMIT 20").map_err(sql)?;
-        statement.query_map([],|row|Ok(json!({"path":row.get::<_,String>(0)?,"offset":row.get::<_,Option<i64>>(1)?,"session":row.get::<_,Option<String>>(2)?,"response":row.get::<_,Option<String>>(3)?}))).map_err(sql)?.collect::<std::result::Result<Vec<_>,_>>().map_err(sql)
+    // Count and sample the same pending set in one pass. Only the first
+    // 20 rows require materializing diagnostic fields from the JSON.
+    fn pending_summary(&self) -> Result<(u64, Vec<Value>)> {
+        let mut statement = self.connection.prepare(PENDING_RESPONSES).map_err(sql)?;
+        let mut rows = statement.query([]).map_err(sql)?;
+        let mut count = 0;
+        let mut sample = Vec::new();
+        while let Some(row) = rows.next().map_err(sql)? {
+            count = row.get::<_, i64>(0).map_err(sql)? as u64;
+            sample.push(json!({
+                "path": row.get::<_,String>(1).map_err(sql)?,
+                "offset": row.get::<_,Option<i64>>(2).map_err(sql)?,
+                "session": row.get::<_,Option<String>>(3).map_err(sql)?,
+                "response": row.get::<_,Option<String>>(4).map_err(sql)?
+            }));
+        }
+        Ok((count, sample))
+    }
+
+    #[cfg(test)]
+    fn pending_response_count(&self) -> Result<u64> {
+        self.pending_summary().map(|(n, _)| n)
+    }
+    #[cfg(test)]
+    fn pending_responses(&self) -> Result<Vec<Value>> {
+        self.pending_summary().map(|(_, sample)| sample)
     }
 
     pub(super) fn get_meta(&self, key: &str) -> Result<Option<String>> {
@@ -2053,6 +2197,7 @@ impl Store {
     /// Runtime attribution is an additive metadata namespace. Keeping source
     /// evidence unchanged preserves replay/deduplication and schema-v1 readers.
     pub(super) fn import_attribution(&self, now: u64) -> Result<()> {
+        use std::io::ErrorKind;
         if self._lock.is_none() {
             return Err("read-only usage database".into());
         }
@@ -2060,23 +2205,79 @@ impl Store {
             self.set_meta("codex_attribution_since", &now.to_string())?;
         }
         let directory = crate::usage::attribution::spool(&self.path);
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("read attribution spool: {e}")),
+        let report = |path: &Path, error: &std::io::Error| {
+            self.record_issue(&StoreIssue {
+                category: "attribution".into(),
+                message: error.to_string(),
+                path: Some(path.to_string_lossy().into_owned()),
+                offset: None,
+            })
         };
-        let ready = entries.filter_map(|entry| match entry {
-            Ok(entry) if entry.path().extension().is_some_and(|s| s == "json") => {
-                Some(Ok(entry.path()))
+        let mut spool = self.spool.borrow_mut();
+        let entries = match crate::usage::attribution::entries(&directory) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => {
+                if spool.available != Some(false) {
+                    report(&directory, &e)?;
+                    spool.available = Some(false);
+                }
+                return Ok(());
             }
-            Ok(_) => None,
-            Err(error) => Some(Err(error.to_string())),
-        });
-        for path in ready.take(256) {
-            let path = path?;
-            let incoming = crate::usage::attribution::read(&path)?;
-            self.store_attribution(&incoming)?;
-            fs::remove_file(&path).map_err(|e| format!("remove imported observation: {e}"))?;
+        };
+        if spool.available != Some(true) {
+            self.resolve_issues(&directory.to_string_lossy(), "attribution")?;
+            spool.available = Some(true);
+        }
+        let Some(entries) = entries else {
+            spool.deferred.clear();
+            return Ok(());
+        };
+        // Failed inputs stay available for repair. Skip them before applying
+        // the batch limit so a corrupt backlog cannot starve new observations.
+        let stamp = |path: &Path| fs::symlink_metadata(path).ok().map(|m| super::stamp(&m));
+        spool
+            .deferred
+            .retain(|path, failure| now < failure.retry_at && stamp(path) == failure.stamp);
+        let mut budget = 256;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| format!("read attribution spool: {e}"))?
+                .path();
+            if path.extension().is_none_or(|s| s != "json") || spool.deferred.contains_key(&path) {
+                continue;
+            }
+            let original = stamp(&path);
+            let result = match crate::usage::attribution::read(&path) {
+                Ok(incoming) => {
+                    self.store_attribution(&incoming)?;
+                    self.resolve_issues(&path.to_string_lossy(), "attribution")?;
+                    fs::remove_file(&path)
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result
+                && error.kind() != ErrorKind::NotFound
+            {
+                report(&path, &error)?;
+                // Invalid data needs a new file revision; I/O errors can recover unaided.
+                let retry_at = if error.kind() == ErrorKind::InvalidData {
+                    u64::MAX
+                } else {
+                    now.saturating_add(30)
+                };
+                spool.deferred.insert(
+                    path,
+                    DeferredObservation {
+                        stamp: original,
+                        retry_at,
+                    },
+                );
+            }
+            budget -= 1;
+            if budget == 0 {
+                break;
+            }
         }
         Ok(())
     }
@@ -2111,17 +2312,28 @@ impl Store {
         })
     }
 
-    /// Exact runtime identity only: never apply the historical creator-account fallback.
-    pub(super) fn quota_account(&self, session: &str, turn: &str) -> Result<Option<String>> {
+    /// Exact runtime identity only. Quota must always use the candidate's own turn.
+    pub(super) fn observed_account(&self, session: &str, turn: &str) -> Result<Option<String>> {
+        Ok(self
+            .turn_observation(session, turn)?
+            .and_then(|obs| obs.account))
+    }
+
+    fn turn_observation(
+        &self,
+        session: &str,
+        turn: &str,
+    ) -> Result<Option<crate::usage::attribution::Observation>> {
         let key = format!("codex_turn:{}", json!([session, turn]));
         let Some(raw) = self.get_meta(&key)? else {
             return Ok(None);
         };
         let observation: crate::usage::attribution::Observation =
             serde_json::from_str(&raw).map_err(|_| "invalid stored runtime observation")?;
-        Ok((observation.valid() && observation.runtime == "daemon")
-            .then_some(observation.account)
-            .flatten())
+        if !observation.valid() || observation.session != session || observation.turn != turn {
+            return Err("invalid stored runtime identity".into());
+        }
+        Ok(Some(observation))
     }
 
     /// Indexed probe for records that become visible when the observation
@@ -2156,38 +2368,81 @@ impl Store {
         start: i64,
         end: i64,
         mut visit: impl FnMut(Record),
-    ) -> Result<()> {
+    ) -> Result<ProjectionStats> {
+        let mut projection = Projection::default();
+        // CLI status already holds a wider snapshot covering all diagnostics.
+        let transaction = self
+            .connection
+            .is_autocommit()
+            .then(|| self.connection.unchecked_transaction())
+            .transpose()
+            .map_err(sql)?;
         let since = self
             .get_meta("codex_attribution_since")?
             .and_then(|s| s.parse::<i64>().ok());
-        let transaction = self.connection.unchecked_transaction().map_err(sql)?;
         {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT e.record, a.value FROM events e
-                    JOIN observations o ON o.id=e.observation_id
-                    LEFT JOIN metadata a ON a.key='codex_turn:' || json_array(
-                        json_extract(o.evidence,'$.session'),json_extract(o.evidence,'$.turn'))
-                    WHERE e.ts>=?1 AND e.ts<?2",
-                )
+            let mut statement = self
+                .connection
+                .prepare(include_str!("store/usage.sql"))
                 .map_err(sql)?;
-            let mut rows = statement.query(params![start, end]).map_err(sql)?;
+            let mut rows = statement.query(params![start, end, since]).map_err(sql)?;
             while let Some(row) = rows.next().map_err(sql)? {
-                let value = row.get_ref(0).map_err(sql)?;
-                let raw = value
-                    .as_str()
-                    .map_err(|_| "stored metering record is not UTF-8 text")?;
+                let text = |index: usize| {
+                    row.get_ref(index)
+                        .map_err(sql)?
+                        .as_str_or_null()
+                        .map_err(|_| "invalid stored metering text".to_owned())
+                };
+                let raw = text(0)?.ok_or("missing metering record")?;
+                let selected = || text(2)?.ok_or_else(|| "missing selected evidence".to_owned());
                 let mut usage: CountedUsage = serde_json::from_str(raw)
                     .map_err(|e| format!("invalid stored metering record: {e}"))?;
                 if let Some(meta) = usage.codex.as_mut() {
-                    let observation: Option<String> = row.get(1).map_err(sql)?;
-                    if let Some(raw) = observation {
+                    let creator = meta.account.take();
+                    let assignment = if let Some(raw) = text(1)? {
                         let attribution: crate::usage::attribution::Observation =
-                            serde_json::from_str(&raw).map_err(|_| "invalid stored attribution")?;
-                        meta.account = attribution.account;
+                            serde_json::from_str(raw).map_err(|_| "invalid stored attribution")?;
+                        projection.stats.codex_direct_events +=
+                            u64::from(attribution.account.is_some());
+                        attribution
+                            .account
+                            .ok_or(if attribution.runtime == "conflict" {
+                                Gap::Conflict
+                            } else {
+                                Gap::NonAccount
+                            })
                     } else if since.is_some_and(|since| usage.ts >= since) {
-                        meta.account = None;
-                    }
+                        projection.derived_account(
+                            self,
+                            selected()?,
+                            text(3)?,
+                            text(5)?,
+                            creator.as_deref(),
+                        )?
+                    } else {
+                        projection.stats.codex_historical_events += u64::from(creator.is_some());
+                        creator.clone().ok_or(Gap::MissingCreator)
+                    };
+                    meta.account = match assignment {
+                        Ok(account) => Some(account),
+                        Err(reason)
+                            if reason.allows_confirmation()
+                                && self.confirmations.matches(
+                                    text(4)?.ok_or("missing event key")?,
+                                    usage.ts,
+                                    creator.as_deref(),
+                                ) =>
+                        {
+                            projection.stats.codex_confirmed_events += 1;
+                            creator
+                        }
+                        Err(reason) => {
+                            *projection.stats.codex_unassigned.entry(reason).or_default() += 1;
+                            None
+                        }
+                    };
+                } else if usage.dsh.is_none() && projection.copied_message(usage.ts, selected()?) {
+                    continue;
                 }
                 visit(Record {
                     codex: usage.codex,
@@ -2205,7 +2460,10 @@ impl Store {
                 });
             }
         }
-        transaction.commit().map_err(sql)
+        if let Some(tx) = transaction {
+            tx.commit().map_err(sql)?;
+        }
+        Ok(projection.stats)
     }
 
     #[cfg(test)]
@@ -2226,6 +2484,11 @@ impl Store {
     }
 
     pub(super) fn status(&self) -> Result<Value> {
+        self.status_with(Self::storage_metrics)
+    }
+
+    fn status_with(&self, storage_metrics: impl FnOnce(&Self) -> Result<Value>) -> Result<Value> {
+        let snapshot = self.connection.unchecked_transaction().map_err(sql)?;
         let schema = validate(&self.connection)?;
         let events: i64 = self
             .connection
@@ -2239,11 +2502,25 @@ impl Store {
             .connection
             .query_row("SELECT COUNT(*) FROM source_files", [], |r| r.get(0))
             .map_err(sql)?;
-        let storage = self.storage_metrics()?;
-        let (accounts, unattributed_events, dsh) = self.usage_counts()?;
-        Ok(
-            json!({"schema":schema,"normalizer_version":NORMALIZER_VERSION,"sqlite":rusqlite::version(),"database":self.path,"collector_active":self.collector_active()?,"events":events,"observations":observations,"files":files,"storage":storage,"last_success":self.get_meta("last_success")?,"importing":self.get_meta("importing")?,"roots":self.get_meta("roots")?,"heartbeat":self.get_meta("heartbeat")?,"pending_responses":self.pending_responses()?,"pending_response_count":self.pending_response_count()?,"unresolved_parent_count":self.unresolved_parent_count()?,"unresolved_issues":self.issue_count()?,"issues":self.unresolved_issues()?,"accounts":accounts,"unattributed_events":unattributed_events,"dsh":dsh,"runtime_attribution":self.attribution_status()?}),
-        )
+        let storage = storage_metrics(self)?;
+        let (accounts, unattributed_events, dsh, projection) = self.usage_counts()?;
+        let (pending_response_count, pending_responses) = self.pending_summary()?;
+        let status = json!({
+            "schema":schema, "normalizer_version":NORMALIZER_VERSION, "sqlite":rusqlite::version(),
+            "database":self.path, "collector_active":self.collector_active()?,
+            "events":events, "projection":projection, "observations":observations,
+            "invalid_confirmations":self.confirmations.invalid,
+            "files":files, "storage":storage, "last_success":self.get_meta("last_success")?,
+            "importing":self.get_meta("importing")?, "roots":self.get_meta("roots")?,
+            "heartbeat":self.get_meta("heartbeat")?, "pending_responses":pending_responses,
+            "pending_response_count":pending_response_count,
+            "unresolved_parent_count":self.unresolved_parent_count()?,
+            "unresolved_issues":self.issue_count()?, "issues":self.unresolved_issues()?,
+            "accounts":accounts, "unattributed_events":unattributed_events,
+            "dsh":dsh, "runtime_attribution":self.attribution_status()?
+        });
+        snapshot.commit().map_err(sql)?;
+        Ok(status)
     }
 
     fn attribution_status(&self) -> Result<Value> {
@@ -2260,17 +2537,17 @@ impl Store {
         }
         Ok(
             json!({"since":self.get_meta("codex_attribution_since")?,"turns":counts,
-            "basis":"daemon account observations; embedded/conflicting/missing future identity remains unknown"}),
+            "basis":"direct turn, historical creator, verified root or initial exec, or exact local confirmation. See projection for gaps"}),
         )
     }
 
     /// Effective account counts, including runtime overrides and unknowns.
-    fn usage_counts(&self) -> Result<(BTreeMap<String, i64>, i64, Value)> {
+    fn usage_counts(&self) -> Result<(BTreeMap<String, i64>, i64, Value, ProjectionStats)> {
         let mut accounts = BTreeMap::new();
         let mut unattributed = 0;
         let mut imported = 0_u64;
         let mut unpriced = 0_u64;
-        self.visit_records(i64::MIN, i64::MAX, |record| {
+        let stats = self.visit_records(i64::MIN, i64::MAX, |record| {
             if record.dsh.is_some() {
                 imported += 1;
                 unpriced += u64::from(record.deepseek_rates().is_none());
@@ -2297,17 +2574,18 @@ impl Store {
             accounts,
             unattributed,
             json!({"imported":imported,"unpriced":unpriced,"unassigned":unassigned}),
+            stats,
         ))
     }
 
     /// Aggregate-only sizing evidence for status and isolated benchmarks. This
     /// intentionally does not run on the periodic health/query path.
     pub(super) fn storage_metrics(&self) -> Result<Value> {
-        let (canonical,evidence):(i64,i64)=self.connection.query_row("SELECT COALESCE(SUM(length(CAST(canonical AS BLOB))),0),COALESCE(SUM(length(CAST(evidence AS BLOB))),0) FROM observations",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(sql)?;
+        let (canonical,evidence):(i64,i64)=self.connection.query_row("SELECT COALESCE(SUM(octet_length(canonical)),0),COALESCE(SUM(octet_length(evidence)),0) FROM observations",[],|row|Ok((row.get(0)?,row.get(1)?))).map_err(sql)?;
         let records: i64 = self
             .connection
             .query_row(
-                "SELECT COALESCE(SUM(length(CAST(record AS BLOB))),0) FROM events",
+                "SELECT COALESCE(SUM(octet_length(record)),0) FROM events",
                 [],
                 |row| row.get(0),
             )
@@ -2476,7 +2754,7 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             }
             let mut attribution = transaction.prepare(
-                "SELECT key,value FROM metadata WHERE key='codex_attribution_since' OR key LIKE 'codex_turn:%' ORDER BY key"
+                "SELECT key,value FROM metadata WHERE key='codex_attribution_since' OR key GLOB 'codex_turn:*' OR key GLOB 'codex_exec:*' ORDER BY key"
             ).map_err(sql)?;
             for row in attribution
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))

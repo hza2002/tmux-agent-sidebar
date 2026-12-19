@@ -280,28 +280,39 @@ fn observe_turn(event: &AgentEvent, embedded: bool, control: Option<&Path>, dead
     }) {
         return;
     }
+    if let Some(observation) = turn_observation(session, turn, embedded, control, deadline)
+        && let Err(error) = crate::usage::attribution::publish(&observation)
+    {
+        eprintln!("codex usage attribution: {error}");
+    }
+}
+
+fn turn_observation(
+    session: &str,
+    turn: &str,
+    embedded: bool,
+    control: Option<&Path>,
+    deadline: Instant,
+) -> Option<crate::usage::attribution::Observation> {
+    // A failed lookup or unproven server supplies no observation. Publishing
+    // daemon/None here would permanently conflict with a successful hook.
     let account = if embedded {
         None
     } else {
-        control.and_then(|path| {
-            transport::account_id(
-                path,
-                deadline.min(Instant::now() + Duration::from_millis(250)),
-            )
-            .ok()
-            .flatten()
-        })
+        transport::account_id(
+            control?,
+            deadline.min(Instant::now() + Duration::from_millis(250)),
+        )
+        .inspect_err(|error| eprintln!("codex usage attribution: {error}"))
+        .ok()?
     };
-    let observation = crate::usage::attribution::Observation {
-        session: session.clone(),
-        turn: turn.clone(),
+    Some(crate::usage::attribution::Observation {
+        session: session.to_owned(),
+        turn: turn.to_owned(),
         observed_at: crate::time::now_epoch_secs(),
         runtime: if embedded { "embedded" } else { "daemon" }.into(),
         account,
-    };
-    if let Err(error) = crate::usage::attribution::publish(&observation) {
-        eprintln!("codex usage attribution: {error}");
-    }
+    })
 }
 
 fn v7_timestamp(id: &str) -> Option<&str> {
@@ -392,6 +403,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     const ID: &str = "01a12ada-edfc-75a3-a451-d6312dd93d6d";
+
+    #[test]
+    fn failed_or_unproven_daemon_reads_cannot_publish_a_false_signout() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.sock");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(turn_observation(ID, "t1", false, None, deadline).is_none());
+        assert!(turn_observation(ID, "t1", false, Some(&missing), deadline).is_none());
+        let embedded = turn_observation(ID, "t1", true, None, deadline).unwrap();
+        assert_eq!(embedded.runtime, "embedded");
+        assert_eq!(embedded.account, None);
+    }
+
     fn event(name: &str) -> AgentEvent {
         crate::event::resolve_adapter("codex")
             .unwrap()

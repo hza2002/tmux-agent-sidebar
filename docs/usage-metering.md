@@ -15,14 +15,27 @@ server cannot be read. `cx全部` counts all local Codex metering records.
 
 Runtime prompt/stop observations are matched by exact session and turn IDs.
 Before the persisted attribution boundary, unobserved records retain the creator
-account as a historical approximation. After it, absent observations, embedded
-processes and conflicting observations remain unassigned. Account observations
-assume the accepted deployment: one official account in the shared daemon and
-third-party providers using `--no-daemon`; they are not billing receipts and do
-not support custom per-thread provider routing inside that daemon. Records with
-no account remain in the all-accounts row. DeepSeek keeps its model-based spend
-bucket. `usage-history status` exposes effective account counts, unassigned
-counts, runtime turn counts and the attribution boundary.
+account as a historical approximation. After it, a spawned request can use
+its exact root turn, and a fresh local exec run can use its initial turn
+under the checks below. Conflicts remain unresolved by automatic inference.
+Control errors supply no observation. An explicit sign-out, API-key login or
+embedded runtime supplies an observation with no official account. Account observations
+assume one official account in the shared daemon and third-party providers
+using `--no-daemon`. They cannot verify provider billing or custom per-thread
+routing inside that daemon. Records with no account remain in the all-accounts
+row. DeepSeek keeps its model-based spend bucket.
+
+`usage-history status` exposes effective account counts, unassigned counts,
+runtime turn counts and the attribution boundary. The `projection` object
+separates direct observations, historical estimates, verified daemon children,
+initial exec turns, their children and operator confirmations. These counts
+sum to the assigned Codex events. `codex_unassigned` breaks the remaining
+events down by missing or conflicting evidence, explicit non-account runtimes,
+creator mismatches and unverified lineage. `claude_copies_skipped` counts
+Claude Code transcript copies excluded from totals.
+The top-level `events` count includes all stored events before these checks.
+One SQLite read snapshot covers the database fields of a status report. The
+pending count includes every unmatched response. The sample shows up to 20.
 
 The account row owns `本期`: the weekly reset timestamp belongs to one account,
 so there is no shared cross-account cycle. Its windows are `本期` then
@@ -116,6 +129,15 @@ contributions in the same row. Each request uses the published price for its
 recorded model and time. A custom endpoint may bill differently. Metering
 requires no DeepSeek credentials or account requests.
 
+Claude Code sidechains contribute their own usage. Missing, null and empty
+request IDs are equivalent. Without a request ID, two sessions can contain
+copies of the same DeepSeek response. The projection
+counts one copy only when the message UUID, timestamp at millisecond precision
+or better, working directory, sidechain flag, model and all other canonical
+fields apart from session ID agree. A shared token count alone has no effect.
+Wrappers such as `dst` that launch DSH and use its session files contribute
+through that same DSH source.
+
 DSH v4 sessions can be plain JSONL or checksummed Zstandard frames. The reader
 counts each settled model attempt once, including measured retries. It skips
 inherited fork history and includes the child's own requests. A reported token
@@ -126,22 +148,70 @@ its window incomplete. Persistent history warnings cover malformed input and
 unresolved model attribution. `usage-history status` reports effective DSH records, unpriced
 records and attempts with unassigned models. See the [DSH metering decision](decisions/2026-12-02-dsh-usage-history.md).
 
-Codex account attribution follows the
-runtime observation policy above; missing hooks, turn IDs or unsupported runtime
-modes reduce account coverage. Subagents without their own observations remain
-unassigned. No view claims account-wide billing completeness.
+For Codex, a direct child observation always takes precedence, including
+an unknown or conflicting one. Otherwise the selected event must have one
+unambiguous response with matching child thread, turn and parent thread.
+Both must follow the creation of the child. The collector preserves a newly
+proven response link when the same count reappears. Competing responses
+linked through one count block inherited attribution. Pre-fork copies cannot
+replace the original. The response must name that parent as the root session
+and identify a distinct root turn. A different child creator account blocks
+this fallback. A compaction response uses its explicit turn even if the
+preceding turn context has yet to change.
+
+Local `codex exec` runs do not own interactive panes. The collector checks
+the first two records within a 128 KiB prefix, including a one-time check
+on older checkpoints. The initial root task must start within one second
+of a new account-scoped exec header, with matching session, thread and
+turn identities, explicit exec origin and trigger, and no fork or parent.
+The creator must agree with the event. This is a local inference limited to
+the initial turn and verified children. It never extends to a later resume.
+Conflicting starts invalidate the inference. Ordinary forks and ambiguous
+responses remain unassigned. Quota still requires a direct observation for
+the candidate's own turn. See the
+[usage provenance decision](decisions/2026-12-20-usage-provenance.md).
+No view claims account-wide billing completeness.
+
+### Explicit local confirmations
+
+When independent evidence resolves an otherwise missing or conflicting
+response, a local operator can add `usage.confirmations.json` next to
+`usage.sqlite3` (mode 0600). It contains a JSON array of objects with
+`session`, `response`, `ts` (event epoch seconds) and `account`. All four
+fields must match the exact stored response key, event time and creator.
+There are no wildcard or date-wide assignments. Known observations, explicit
+non-account runtimes, mismatched accounts and unverified lineage take priority.
+`codex_confirmed_events` counts matches separately. A malformed, duplicate,
+symlinked, nonregular or oversized file (over 4 MiB) is ignored as a whole and reported
+through `invalid_confirmations`. Reopen the reader after changing or removing
+the file. Store it separately from SQLite backups and evidence exports.
+Confirmations never change raw observations, quota, prices or aggregate usage.
+
+### Persistence
 
 Hooks spool allowlisted observations beside `usage.sqlite3` in the private
 `usage.attribution/` directory. Only the existing collector writes SQLite; it
 imports at most 256 spool entries per pass, commits before deleting each input,
-and retains conflicting observations as unknown. The ledger uses additive
-`codex_turn:` metadata and `codex_attribution_since`; raw source evidence and
-records remain unchanged. Late observations affect the next query without a
-transcript replay. SQLite backups retain the overlay; JSONL exports include
-`runtime_attribution` entries alongside the original evidence/events. Schema and
-normalizer remain version 1 because extraction and canonical identity did not
-change. Older binaries ignore the overlay and must not be used for account
-reporting after rollout. See the [runtime decision](decisions/2026-10-28-codex-runtime-attribution.md).
+and retains conflicting observations as unknown. An observation must include
+the `account` field, including an explicit `null` when no account applies.
+Malformed entries stay in place and raise an `attribution` issue. Changed files
+can be retried on the next pass. Unchanged invalid data does not consume a
+batch slot. Correcting and successfully importing the file clears its issue.
+
+The ledger uses additive `codex_turn:` and `codex_exec:` metadata with
+`codex_attribution_since`. Late observations affect the next query without
+transcript replay. SQLite backups retain the overlay. JSONL exports include
+`runtime_attribution` entries alongside the original evidence and events.
+An optional `codex_turn` on an effective event records a corrected turn or
+an explicit null when the evidence conflicts. Quota never uses this field.
+
+On first writer open, a one-time transaction repairs provable fork links,
+resolves outdated turn selections and reselects repeated Claude messages
+shared across sessions. A large history can delay the first usage update.
+The transaction preserves source cursors, earlier observations and schema
+compatibility. Missing evidence cannot be recreated from matching counters.
+Use a binary with the current projection for account reporting.
+See the [runtime decision](decisions/2026-10-28-codex-runtime-attribution.md).
 
 `?` marks unpriced records; a displayed amount with `?` is only the priced
 subtotal. If none of those records can be priced, show `$--?`, not zero. Explicit

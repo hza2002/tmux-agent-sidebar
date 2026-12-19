@@ -220,6 +220,7 @@ impl Scan {
                 prefix_hash,
                 boundary_hash,
                 extractor_version: EXTRACTOR_VERSION,
+                codex_start: None,
             }
         };
         let context = if append {

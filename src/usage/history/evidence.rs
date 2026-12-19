@@ -19,8 +19,18 @@ pub(super) struct Context {
     last_key: Option<String>,
     last_usage: Option<CounterVector>,
     last_turn: Option<String>,
+    // A task can start before turn_context arrives. Keep attribution separate
+    // from canonical context and cumulative keys so old replays still dedupe.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_task: Option<PendingTask>,
     fork_warning_emitted: bool,
     response: Option<ResponseContext>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingTask {
+    // An invalid start revokes the previous turn without establishing another.
+    turn: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -31,6 +41,8 @@ struct ResponseContext {
     usage: CounterVector,
     thread_usage: Option<CounterVector>,
     turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    declared_turn: Option<String>,
 }
 
 /// Optional counters remain optional; missing is not a reported zero.
@@ -80,6 +92,56 @@ pub(super) struct Selection {
     pub selected: usize,
 }
 
+impl Evidence {
+    pub(super) fn is_fork_copy(&self) -> bool {
+        self.source == "codex"
+            && self
+                .fork_ts
+                .as_deref()
+                .and_then(timestamp_order)
+                .is_some_and(|fork| {
+                    timestamp_order(&self.raw_ts).is_some_and(|event| event <= fork)
+                })
+    }
+
+    /// A paired fork count has two independent links. The response may
+    /// belong to a different thread, so recover the local ID from the header.
+    /// The same calculation repairs older ledgers without reading transcripts.
+    pub(super) fn fork_link(&self) -> Option<Self> {
+        if self.kind != "token_count"
+            || self.weak
+            || self.related_response.is_none()
+            || !self.is_fork_copy()
+        {
+            return None;
+        }
+        let facts: Value = serde_json::from_str(&self.canonical).ok()?;
+        let local = text(&facts["context"]["id"])?;
+        let parent = self.parent_session.as_deref()?;
+        let turn = facts["context"]["turn_id"].as_str()?;
+        let total = self.cumulative.as_ref()?;
+        let epoch = facts["reset_epoch"].as_u64()?;
+        let local_key = count_key(&local, Some(turn), epoch, total);
+        let parent_key = count_key(parent, Some(turn), epoch, total);
+        if local_key == parent_key
+            || !self
+                .related_key
+                .as_ref()
+                .is_some_and(|k| k == &local_key || k == &parent_key)
+        {
+            return None;
+        }
+        let mut link = self.clone();
+        link.session = Some(local);
+        link.key = local_key;
+        link.related_key = Some(parent_key);
+        link.related_response = None;
+        link.issue = None;
+        set_record_key(link.record.as_mut()?, &link.key);
+        Some(link)
+    }
+}
+
 /// Reconcile a group already linked by identity/explicit response association.
 /// Callers must not group records merely because their token counts match.
 pub(super) fn reconcile(group: &[Evidence]) -> Option<Selection> {
@@ -97,27 +159,41 @@ pub(super) fn reconcile(group: &[Evidence]) -> Option<Selection> {
             selected,
         });
     }
-    let response = group
+    // Use a real key from one observation. Mixing the owner of one
+    // response with another response ID would create an unreachable event.
+    let key = group
         .iter()
-        .find_map(|e| e.response.as_deref().or(e.related_response.as_deref()));
-    let owner = group
-        .iter()
-        .find(|e| e.kind == "token_usage_record")
-        .or_else(|| group.iter().find(|e| e.related_response.is_some()))
-        .unwrap_or(first);
-    let key = response.map_or_else(
-        || first.key.clone(),
-        |id| response_key(owner.session.as_deref(), id, &owner.source_path),
-    );
+        .filter(|e| e.kind == "token_usage_record")
+        .min_by_key(|e| (e.is_fork_copy(), &e.key))
+        .map(|e| &e.key)
+        .or_else(|| {
+            group
+                .iter()
+                .find(|e| e.related_response.is_some() || e.response.is_some())
+                .map(|e| &e.key)
+        })
+        .unwrap_or(&first.key)
+        .clone();
     let has_marker = group.iter().any(|e| e.kind == "compacted");
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Rank {
+        original: bool,
+        count: bool,
+        preference: i64,
+    }
     let mut candidates = group.iter().enumerate().filter_map(|(index, e)| {
         let r = e.record.as_ref().or_else(|| {
             (has_marker && e.kind == "token_usage_record")
                 .then_some(e.candidate.as_ref())
                 .flatten()
         })?;
-        // An ordinary token_count supersedes a countable compaction representation.
-        let rank = i64::from(e.kind == "token_count");
+        // Prefer the original over a copied fork prefix in either import order.
+        // Within one origin, a count supersedes a compaction representation.
+        let rank = Rank {
+            original: !e.is_fork_copy(),
+            count: e.kind == "token_count",
+            preference: e.preference,
+        };
         Some((index, e, r, rank))
     });
     let Some(mut chosen) = candidates.next() else {
@@ -130,8 +206,16 @@ pub(super) fn reconcile(group: &[Evidence]) -> Option<Selection> {
     };
     let mut issue = None;
     for candidate in candidates {
-        if same_record_usage(chosen.2, candidate.2) {
-            if candidate.3 > chosen.3 {
+        let fork_copy = !chosen.3.original || !candidate.3.original;
+        if same_record_usage(chosen.2, candidate.2, fork_copy) {
+            // Both window membership and Claude copy detection depend on
+            // which observation wins. Prefer the main chain even at equal
+            // usage, then break ties independently of ingestion order.
+            if candidate.3 > chosen.3
+                || (candidate.3 == chosen.3
+                    && (timestamp_order(&candidate.1.raw_ts), &candidate.1.canonical)
+                        < (timestamp_order(&chosen.1.raw_ts), &chosen.1.canonical))
+            {
                 chosen = candidate;
             }
         } else if first.source == "claude" && candidate.1.preference > chosen.1.preference {
@@ -150,8 +234,18 @@ pub(super) fn reconcile(group: &[Evidence]) -> Option<Selection> {
     })
 }
 
-fn same_record_usage(a: &Record, b: &Record) -> bool {
-    a.tokens == b.tokens && a.family == b.family && a.codex == b.codex
+fn same_record_usage(a: &Record, b: &Record, fork_copy: bool) -> bool {
+    if a.tokens != b.tokens || a.family != b.family {
+        return false;
+    }
+    // A fork header can carry its own creator into copied history. Only
+    // disregard that field when comparing a proven copy with another record.
+    if fork_copy && let (Some(original), Some(copy)) = (&a.codex, &b.codex) {
+        let mut normalized = copy.clone();
+        normalized.account.clone_from(&original.account);
+        return *original == normalized;
+    }
+    a.codex == b.codex
 }
 
 fn set_record_key(record: &mut Record, key: &str) {
@@ -228,6 +322,18 @@ pub(super) fn quota_line(line: &str, context: &mut Context) -> Option<QuotaCandi
     match value["type"].as_str()? {
         // Only quota_header may establish identity; copied tail headers cannot change it.
         "session_meta" => None,
+        "event_msg" if value["payload"]["type"] == "task_started" => {
+            clear_quota_turn(context);
+            None
+        }
+        "token_usage_record" => {
+            if let Some(turn) = value["payload"].get("turn_id")
+                && context.fields.get("turn_id") != Some(turn)
+            {
+                clear_quota_turn(context);
+            }
+            None
+        }
         "turn_context" => {
             // Missing/invalid turn declarations revoke the preceding turn.
             context.fields.remove("turn_id");
@@ -256,14 +362,16 @@ pub(super) fn quota_header(line: &str) -> Option<Context> {
 
 fn quota_candidate(v: &Value, context: &Context) -> Option<QuotaCandidate> {
     let payload = v.get("payload")?;
-    if v.get("type")?.as_str()? != "event_msg" || payload.get("type")?.as_str()? != "token_count" {
+    if context.pending_task.is_some()
+        || v.get("type")?.as_str()? != "event_msg"
+        || payload.get("type")?.as_str()? != "token_count"
+    {
         return None;
     }
     let session = context_field(context, "id")?;
     let turn = context_field(context, "turn_id")?;
     if !crate::adapter::codex::identity::canonical_uuid(&session)
-        || turn.len() > 256
-        || turn.chars().any(char::is_control)
+        || !crate::usage::attribution::valid_turn(&turn)
     {
         return None;
     }
@@ -338,6 +446,16 @@ fn text(v: &Value) -> Option<String> {
 
 fn key(parts: &[Value]) -> String {
     serde_json::to_string(parts).expect("JSON value serialization cannot fail")
+}
+
+fn count_key(session: &str, turn: Option<&str>, epoch: u64, total: &CounterVector) -> String {
+    key(&[
+        json!("codex_count"),
+        json!(session),
+        json!(turn),
+        json!(epoch),
+        json!(total),
+    ])
 }
 
 fn response_key(session: Option<&str>, response: &str, path: &str) -> String {
@@ -598,6 +716,10 @@ fn record(
     })
 }
 
+pub(super) fn claude_request_id(v: &Value) -> Option<String> {
+    text(&v["requestId"]).or_else(|| text(&v["message"]["request_id"]))
+}
+
 fn parse_claude(v: &Value, path: &Path, offset: u64) -> Result<Vec<Evidence>, String> {
     let Some(message) = v.get("message").filter(|m| m.is_object()) else {
         return Ok(Vec::new());
@@ -617,7 +739,7 @@ fn parse_claude(v: &Value, path: &Path, offset: u64) -> Result<Vec<Evidence>, St
     let (usage, raw_usage) = counters(usage, true)?;
     let session = text(&v["sessionId"]);
     let message_id = text(&message["id"]);
-    let request = text(&v["requestId"]).or_else(|| text(&message["request_id"]));
+    let request = claude_request_id(v);
     let sidechain = v.get("isSidechain").and_then(Value::as_bool);
     let weak = message_id.is_none() || request.is_none() && session.is_none();
     let source_path = path.to_string_lossy().into_owned();
@@ -645,6 +767,14 @@ fn parse_claude(v: &Value, path: &Path, offset: u64) -> Result<Vec<Evidence>, St
         "message".into(),
         selected(message, &["id", "request_id", "model"]),
     );
+    // selected() drops containers. Preserve a non-string marker so malformed
+    // IDs cannot look absent during copy detection. Never retain their contents.
+    if matches!(v["requestId"], Value::Array(_) | Value::Object(_)) {
+        facts["requestId"] = Value::Bool(false);
+    }
+    if matches!(message["request_id"], Value::Array(_) | Value::Object(_)) {
+        facts["message"]["request_id"] = Value::Bool(false);
+    }
     facts
         .as_object_mut()
         .unwrap()
@@ -708,7 +838,7 @@ fn parse_claude(v: &Value, path: &Path, offset: u64) -> Result<Vec<Evidence>, St
     }])
 }
 
-fn timestamp_order(raw: &str) -> Option<(i64, u32)> {
+pub(super) fn timestamp_order(raw: &str) -> Option<(i64, u32)> {
     let seconds = parse_timestamp(raw)?;
     let fractional = raw
         .split_once('.')
@@ -884,8 +1014,29 @@ fn parse_codex(
             return Ok(Vec::new());
         }
         "turn_context" => {
-            c.response = None;
+            // A compaction can arrive before its own turn_context. Carry a
+            // pending pair across that boundary only with an exact turn ID.
+            let incoming = text(&p["turn_id"]).filter(|t| crate::usage::attribution::valid_turn(t));
+            if let Some(response) = &mut c.response
+                && incoming.is_some()
+                && response.declared_turn == incoming
+            {
+                response.turn = incoming;
+            } else {
+                c.response = None;
+            }
+            if p.get("turn_id").is_some() {
+                c.pending_task = None;
+            }
             update_context(c, p, &["model", "turn_id", "service_tier", "cwd"])?;
+            return Ok(Vec::new());
+        }
+        "event_msg" if p["type"] == "task_started" => {
+            c.response = None;
+            c.last_turn = None;
+            c.pending_task = Some(PendingTask {
+                turn: text(&p["turn_id"]).filter(|id| crate::usage::attribution::valid_turn(id)),
+            });
             return Ok(Vec::new());
         }
         "event_msg" if p["type"] == "thread_settings_applied" => {
@@ -920,6 +1071,12 @@ fn parse_codex(
     let source_path = path.to_string_lossy().into_owned();
     let mut session = context_field(c, "id");
     let turn = context_field(c, "turn_id");
+    // The historical counter key uses turn_context. Pair and attribute
+    // with the active task without changing that key on source replay.
+    let active_turn = c
+        .pending_task
+        .as_ref()
+        .map_or_else(|| turn.clone(), |task| task.turn.clone());
     let model = text(&p["model"])
         .or_else(|| text(&p["info"]["model"]))
         .or_else(|| context_field(c, "model"));
@@ -1035,8 +1192,8 @@ fn parse_codex(
                 weak,
             },
         )?);
-        if turn.is_some()
-            && c.last_turn == turn
+        if active_turn.is_some()
+            && c.last_turn == active_turn
             && thread_usage
                 .as_ref()
                 .zip(c.total.as_ref())
@@ -1055,7 +1212,8 @@ fn parse_codex(
             session: session.clone(),
             usage,
             thread_usage,
-            turn: turn.clone(),
+            turn: active_turn.clone(),
+            declared_turn: text(&p["turn_id"]).filter(|t| crate::usage::attribution::valid_turn(t)),
         });
     } else {
         let info = &p["info"];
@@ -1113,13 +1271,12 @@ fn parse_codex(
                     json!(offset),
                 ])
             } else {
-                key(&[
-                    json!("codex_count"),
-                    json!(session.as_deref().unwrap_or(&source_path)),
-                    json!(turn),
-                    json!(c.epoch),
-                    json!(total),
-                ])
+                count_key(
+                    session.as_deref().unwrap_or(&source_path),
+                    turn.as_deref(),
+                    c.epoch,
+                    total,
+                )
             }
         } else {
             key(&[
@@ -1152,7 +1309,7 @@ fn parse_codex(
         let preceding_response = c.response.take();
         if let Some(usage) = &usage {
             if let Some(resp) = preceding_response
-                && resp.turn == turn
+                && resp.turn == active_turn
                 && (same_counters(&resp.usage, usage)
                     || resp
                         .thread_usage
@@ -1179,7 +1336,7 @@ fn parse_codex(
                 c.response = None;
             }
             c.last_usage = Some(usage.clone());
-            c.last_turn = turn.clone();
+            c.last_turn = active_turn.clone();
             c.last_key = Some(identity.clone());
         }
         if let Some(total) = &cumulative {
@@ -1208,13 +1365,7 @@ fn parse_codex(
             .zip(timestamp_order(boundary))
             .is_some_and(|(event, boundary)| event <= boundary)
     {
-        related_key = Some(key(&[
-            json!("codex_count"),
-            json!(parent),
-            json!(turn),
-            json!(c.epoch),
-            json!(total),
-        ]));
+        related_key = Some(count_key(parent, turn.as_deref(), c.epoch, total));
     }
     if kind != "compacted" && parent_session.is_some() && related_key.is_none() && issue.is_none() {
         let position = fork_ts
@@ -1239,7 +1390,13 @@ fn parse_codex(
         }
         c.last_key = Some(identity.clone());
     }
-    Ok(vec![Evidence {
+    // Keep newly observed task boundaries distinct from a legacy bare
+    // count with the same counters but only the preceding turn_context.
+    let task_correction = kind == "token_count" && active_turn != turn;
+    if task_correction {
+        map.insert("task_turn_id".into(), json!(active_turn));
+    }
+    let item = Evidence {
         key: identity,
         canonical: facts.to_string(),
         record: countable,
@@ -1249,7 +1406,7 @@ fn parse_codex(
         session,
         message: None,
         request: None,
-        turn,
+        turn: active_turn,
         response,
         related_response,
         related_key,
@@ -1257,13 +1414,17 @@ fn parse_codex(
         offset,
         kind: kind.into(),
         issue,
-        preference: 0,
+        preference: i64::from(task_correction),
         sidechain: None,
         parent_session,
         fork_ts,
         weak,
         cumulative,
-    }])
+    };
+    let link = item.fork_link();
+    let mut entries = vec![item];
+    entries.extend(link);
+    Ok(entries)
 }
 
 #[cfg(test)]

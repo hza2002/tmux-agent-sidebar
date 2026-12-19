@@ -509,7 +509,10 @@ observation and conflicts can revoke it. No quota fields enter canonical evidenc
 SQLite or parser checkpoints. Already committed log lines are not reread at
 startup; new appended observations or the startup fallback populate the display.
 
-The running daemon owns both quota and the account usage row. Quota fallback
+The running daemon owns both quota and the account usage row. A verified root
+turn can supply an account for spawned usage only. Initial exec attribution
+and explicit response confirmations also affect usage only. Quota always
+requires the candidate's own runtime observation. Quota fallback
 connects to its existing control WebSocket and validates the account before,
 in and after `account/rateLimits/read`. It has a 30-second total deadline and
 never reads or rotates Codex disk credentials or launches an extra server.

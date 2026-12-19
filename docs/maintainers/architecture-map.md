@@ -163,7 +163,16 @@ Invariants:
 
 - original transcript files are read only, and source loss never deletes history;
 - runtime account observations are imported by the same collector and overlaid
-  at query time; no hook process writes SQLite or guesses from current auth files;
+  at query time. The store's `usage.sql` and `projection.rs` resolve verified
+  spawned turns and copied Claude Code messages without changing stored facts.
+  `exec_start.rs` verifies the bounded initial exec prefix. The collector saves
+  that identity separately from observed daemon accounts. Optional exact
+  response confirmations affect only the local reader. The collector retains
+  both directions of count/response associations. The store's `upgrade.rs`
+  reuses reconciliation to repair older associations once per database.
+  The status command reads all database fields in one transaction. Quota always
+  requires direct turn evidence. No hook writes SQLite or guesses
+  from current auth files;
 - cursor, parser context, evidence and effective events commit together;
 - unknown database/normalizer versions never trigger destructive rebuilding;
 - prices are derived from retained counters and event-time price books;

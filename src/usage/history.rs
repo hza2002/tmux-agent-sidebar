@@ -5,6 +5,7 @@ mod dsh_event;
 mod dsh_file;
 mod dsh_inventory;
 mod evidence;
+mod exec_start;
 mod hot;
 mod schedule;
 pub(crate) mod store;
@@ -332,7 +333,7 @@ impl QuotaCandidates {
             let mut retained = Vec::new();
             let mut observations = Vec::new();
             for candidate in &self.retained {
-                let Some(identity) = store.quota_account(&candidate.session, &candidate.turn)?
+                let Some(identity) = store.observed_account(&candidate.session, &candidate.turn)?
                 else {
                     continue;
                 };
@@ -351,7 +352,8 @@ impl QuotaCandidates {
         let mut latest: std::collections::BTreeMap<_, (evidence::QuotaCandidate, bool)> =
             std::collections::BTreeMap::new();
         for candidate in self.retained.iter().chain(&self.pending) {
-            let Some(identity) = store.quota_account(&candidate.session, &candidate.turn)? else {
+            let Some(identity) = store.observed_account(&candidate.session, &candidate.turn)?
+            else {
                 continue;
             };
             if identity != account {
@@ -412,11 +414,13 @@ fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String>
         prefix_hash: 0,
         boundary_hash: 0,
         extractor_version: EXTRACTOR_VERSION,
+        codex_start: None,
     });
     if checkpoint.stamp == current
         && checkpoint.offset == current.4
         && checkpoint.extractor_version == EXTRACTOR_VERSION
         && previous.is_some()
+        && (source.source != Source::Codex || checkpoint.codex_start.is_some())
     {
         store.resolve_issues(&source.path.to_string_lossy(), "source_read")?;
         return Ok(true);
@@ -445,6 +449,12 @@ fn scan_batch(store: &store::Store, source: &SourceFile) -> Result<bool, String>
             .map_or(0, |p| p.generation.saturating_add(1));
         checkpoint.offset = 0;
         checkpoint.context = "{}".into();
+        checkpoint.codex_start = None;
+    }
+    // An older checkpoint can be upgraded without replaying its metering events.
+    if source.source == Source::Codex && checkpoint.codex_start.is_none() {
+        file.rewind().map_err(|e| e.to_string())?;
+        checkpoint.codex_start = exec_start::read(&mut file).map_err(|e| e.to_string())?;
     }
     let mut context: evidence::Context = serde_json::from_str(&checkpoint.context)
         .map_err(|_| "Stored parser context is invalid; history preserved".to_string())?;
@@ -2072,6 +2082,7 @@ mod benchmarks {
             prefix_hash: 0,
             boundary_hash: 0,
             extractor_version: EXTRACTOR_VERSION,
+            codex_start: None,
         };
         let mut ctx = evidence::Context::default();
         for line in [
