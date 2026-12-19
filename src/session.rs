@@ -65,8 +65,15 @@ impl SessionNameScanner {
             }
         }
 
+        // With no registered Claude sessions, skip the entire history walk
+        // but still let the empty seen set evict stale transcript offsets.
+        let projects = if live_sessions.is_empty() {
+            Vec::new()
+        } else {
+            entries(&claude_home.join("projects"))
+        };
         let mut seen = HashSet::new();
-        for project in entries(&claude_home.join("projects")) {
+        for project in projects {
             for path in entries(&project) {
                 if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                     continue;
@@ -190,7 +197,7 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_reader(File::open(path).ok()?).ok()
+    serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
