@@ -122,6 +122,9 @@ cleanup tests.
 ### `src/group.rs`, `src/state/filter.rs`, and `src/state/popup.rs`
 
 Own repository identity, workflow priority, filtering, and repo selection.
+Resolve base Git facts once per path for the current tick. Only `parallel`
+allows concurrent grouping lookups (up to four, including the caller).
+Project groups in original pane order and apply hook overrides per pane.
 
 Invariants:
 

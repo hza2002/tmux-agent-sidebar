@@ -15,6 +15,7 @@ pub enum RefreshMode {
     Legacy,
     Snapshot,
     Focus,
+    Parallel,
 }
 
 impl RefreshMode {
@@ -22,6 +23,7 @@ impl RefreshMode {
         match value {
             Some("snapshot") => Self::Snapshot,
             Some("focus") => Self::Focus,
+            Some("parallel") => Self::Parallel,
             _ => Self::Legacy,
         }
     }
@@ -115,7 +117,8 @@ impl AppState {
             },
         );
         self.focus_state.sidebar_focused = sidebar_focused;
-        self.repo_groups = crate::group::group_panes_by_repo(&sessions);
+        self.repo_groups =
+            crate::group::group_for_refresh(&sessions, self.refresh_mode == RefreshMode::Parallel);
         // Fresh query panes have no file-scanned title. Reapply the cached map
         // every snapshot, not just once after each 10-second scan.
         self.refresh_session_names();
@@ -262,7 +265,9 @@ impl AppState {
         let (query, initial) = match self.refresh_mode {
             RefreshMode::Legacy => (tmux::InventoryQuery::Legacy, Some(probe())),
             RefreshMode::Snapshot => (tmux::InventoryQuery::Snapshot, Some(probe())),
-            RefreshMode::Focus => (tmux::InventoryQuery::Focus(&self.tmux_pane), None),
+            RefreshMode::Focus | RefreshMode::Parallel => {
+                (tmux::InventoryQuery::Focus(&self.tmux_pane), None)
+            }
         };
         let mut inventory = tmux::query_inventory(query);
         let mut focus = initial
@@ -628,6 +633,10 @@ mod tests {
     #[test]
     fn refresh_requires_an_explicit_mode() {
         assert_eq!(RefreshMode::from_option(Some("focus")), RefreshMode::Focus);
+        assert_eq!(
+            RefreshMode::from_option(Some("parallel")),
+            RefreshMode::Parallel
+        );
         for value in [None, Some("legacy"), Some(""), Some("snapshots")] {
             assert_eq!(RefreshMode::from_option(value), RefreshMode::Legacy);
         }

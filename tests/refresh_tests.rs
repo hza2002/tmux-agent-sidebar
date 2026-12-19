@@ -7,11 +7,21 @@ use tmux_agent_sidebar::state::{AppState, RefreshMode};
 
 fn isolated(test: &str, run: impl FnOnce()) {
     if std::env::var("REFRESH_FIXTURE").as_deref() == Ok(test) {
+        // A matching variable inherited from the outside must never cause
+        // fixture writes or tmux probes in the caller's working directory.
+        let cwd = std::env::current_dir().unwrap();
+        for key in ["HOME", "TMUX_TMPDIR", "TMUX_AGENT_ACTIVITY_DIR"] {
+            assert_eq!(std::env::var_os(key).as_deref(), Some(cwd.as_os_str()));
+        }
+        assert!(std::env::var_os("TMUX").is_none() && std::env::var_os("TMUX_PANE").is_none());
+        let path = std::env::var_os("PATH").unwrap();
+        assert_eq!(std::env::split_paths(&path).next().as_ref(), Some(&cwd));
+        assert!(cwd.join("tmux").is_file());
         run();
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = &temp.path().canonicalize().unwrap();
     for (tool, script) in [
         ("ps", "exit 0"),
         ("lsof", "exit 0"),
@@ -31,7 +41,7 @@ esac"#,
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let status = Command::new(std::env::current_exe().unwrap())
+    let output = Command::new(std::env::current_exe().unwrap())
         .args(["--include-ignored", "--exact", test, "--nocapture"])
         .current_dir(root)
         .env_clear()
@@ -44,9 +54,18 @@ esac"#,
             "PATH",
             format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
         )
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for line in stdout.lines().filter(|line| line.contains("paths=")) {
+        println!("{line}");
+    }
+    assert!(root.join("sidebar").is_file(), "fixture did not run");
     assert!(!root.join("unexpected").exists());
 }
 
@@ -84,6 +103,7 @@ fn refresh_focus() {
             RefreshMode::Legacy,
             RefreshMode::Snapshot,
             RefreshMode::Focus,
+            RefreshMode::Parallel,
         ] {
             let mut state = state(mode);
             for (focused, active) in [(false, true), (true, true), (false, false)] {
@@ -102,7 +122,7 @@ fn refresh_focus() {
                 assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
                 assert_eq!(state.focus_state.sidebar_focused, focused);
                 assert!(state.repo_groups.is_empty());
-                let expected = if mode == RefreshMode::Focus {
+                let expected = if matches!(mode, RefreshMode::Focus | RefreshMode::Parallel) {
                     "list-panes -a\n"
                 } else if active && !focused {
                     "display-message -t\nlist-panes -a\nlist-panes -t\n"
@@ -139,5 +159,93 @@ fn refresh_focus() {
             fs::read_to_string("reads").unwrap(),
             "list-panes -a\ndisplay-message -t\n"
         );
+    });
+}
+
+/// Measures AppState::refresh only. Keep Git real, with no remote, network,
+/// tmux server, user data, or ten-second port sweep in the timed region.
+#[test]
+#[ignore = "release measurement of scripted refresh with local Git"]
+fn refresh_benchmark() {
+    use std::time::Instant;
+    isolated("refresh_benchmark", || {
+        for id in 0..16 {
+            let dir = format!("repo{id}");
+            fs::create_dir(&dir).unwrap();
+            for args in [
+                &["init", "-q"][..],
+                &["commit", "--allow-empty", "-qm", "fixture"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .current_dir(&dir)
+                        .args([
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=f@example.invalid",
+                            "-c",
+                            "core.hooksPath=/dev/null"
+                        ])
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        fs::write("sidebar", "0 1 28 24").unwrap();
+        fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
+        for count in [1, 16] {
+            let mut rows = vec![row(0, false, true, "")];
+            for id in 1..=16 {
+                let dir = fs::canonicalize(format!("repo{}", id % count)).unwrap();
+                rows.push(row(id, id == 1, true, dir.to_str().unwrap()));
+            }
+            fs::write("panes", rows.join("\n")).unwrap();
+            let mut runs = [
+                RefreshMode::Legacy,
+                RefreshMode::Snapshot,
+                RefreshMode::Focus,
+                RefreshMode::Parallel,
+            ]
+            .map(|mode| (state(mode), Vec::new()));
+            let mut expected = None;
+            for round in 0..44 {
+                runs.rotate_left(1);
+                for (state, times) in &mut runs {
+                    state.timers.port_scan_initialized = true;
+                    state.timers.last_port_refresh = Instant::now();
+                    let start = Instant::now();
+                    let active = state.refresh();
+                    let elapsed = start.elapsed();
+                    assert!(active);
+                    assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
+                    assert_eq!(state.repo_groups.len(), count);
+                    assert_eq!(
+                        state
+                            .repo_groups
+                            .iter()
+                            .map(|g| g.panes.len())
+                            .sum::<usize>(),
+                        16
+                    );
+                    assert_eq!(
+                        expected.get_or_insert_with(|| state.repo_groups.clone()),
+                        &state.repo_groups
+                    );
+                    if round >= 4 {
+                        times.push(elapsed);
+                    }
+                }
+            }
+            for (state, mut times) in runs {
+                times.sort_unstable();
+                println!(
+                    "{:?} paths={count} panes=16 n=40 median={:?} p95={:?}",
+                    state.refresh_mode, times[19], times[37]
+                );
+            }
+        }
     });
 }
