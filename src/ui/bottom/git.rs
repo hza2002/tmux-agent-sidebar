@@ -551,4 +551,78 @@ mod tests {
          Working tree clean
         ");
     }
+
+    #[test]
+    fn property_pr_overlay_targets_the_printed_number() {
+        let mut frames = Vec::new();
+        for width in [12, 16, 20] {
+            for number in ["1", "10", "100"] {
+                let mut state = AppState::new(String::new());
+                state.git.branch = "main".into();
+                state.git.pr_number = Some(number.into());
+                state.git.remote_url = "https://github.com/user/repo".into();
+                frames.push(render(&mut state, width, 1));
+                let overlay = &state.layout.hyperlink_overlays[0];
+                let col = width - 1 - number.len() as u16;
+                assert_eq!(
+                    (overlay.x, overlay.y),
+                    (col, 0),
+                    "width={width} PR={number}"
+                );
+            }
+        }
+        insta::assert_snapshot!(frames.join("\n"), @"
+        main      #1
+        main     #10
+        main    #100
+        main          #1
+        main         #10
+        main        #100
+        main              #1
+        main             #10
+        main            #100
+        ");
+    }
+}
+
+#[cfg(test)]
+mod property_branch_fit {
+    use super::*;
+
+    #[test]
+    fn a_branch_that_exactly_fits_needs_no_ellipsis() {
+        let mut state = AppState::new(String::new());
+        for part in ["ab", "改", "fix/"] {
+            for count in 1..=16 {
+                state.git.branch = part.repeat(count);
+                let width = crate::ui::text::display_width(&state.git.branch);
+                let (lines, _) = render_git_header(&state, width);
+                let branch = lines.iter().find(|line| line.width() > 0).unwrap();
+                assert_eq!(branch.to_string(), state.git.branch, "width={width}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_narrow_pr {
+    use super::*;
+
+    #[test]
+    fn link_origin_is_clamped_when_the_label_exceeds_the_pane() {
+        let mut state = AppState::new(String::new());
+        state.git.branch = "main".into();
+        state.git.remote_url = "https://github.com/user/repo".into();
+        for digits in 1..=10 {
+            state.git.pr_number = Some("1".repeat(digits));
+            for width in 0..=digits + 2 {
+                let (_, link) = render_git_header(&state, width);
+                assert_eq!(
+                    link.unwrap().x_offset as usize,
+                    width.saturating_sub(digits + 1),
+                    "width={width} digits={digits}"
+                );
+            }
+        }
+    }
 }

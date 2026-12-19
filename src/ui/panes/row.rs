@@ -1284,4 +1284,57 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn property_truncated_branch_uses_all_but_the_label_gutter() {
+        let theme = ColorTheme::default();
+        let git = PaneGitInfo {
+            branch: Some("x".repeat(100)),
+            ..PaneGitInfo::default()
+        };
+        for width in 24..=80 {
+            for ports in [None, Some([3000].as_slice())] {
+                let pane = pane(PermissionMode::Default, PaneStatus::Running, "");
+                let ctx = test_ctx(&theme, width, false);
+                let line = status_row(&pane, &git, ports, &ctx, &StatusIcons::default(), 0);
+                let text = line_text(&line);
+                let (_, tail) = text.split_once(pane.agent.label()).unwrap();
+                let gap = tail.len() - tail.trim_start().len();
+                assert_eq!(gap, 2, "width={width} ports={ports:?} {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn property_git_addition_color_cannot_affect_reply_styles() {
+        let pane = pane_with_response(PermissionMode::Default, PaneStatus::Idle, "reply", true);
+        for width in [16, 24, 40] {
+            let styles = |color| {
+                let theme = ColorTheme {
+                    diff_added: ratatui::style::Color::Indexed(color),
+                    ..ColorTheme::default()
+                };
+                let lines = render_pane_lines_with_ports(
+                    &pane,
+                    &PaneGitInfo::default(),
+                    None,
+                    None,
+                    false,
+                    false,
+                    width,
+                    &StatusIcons::default(),
+                    &theme,
+                    0,
+                );
+                lines[1]
+                    .spans
+                    .iter()
+                    .map(|span| span.style)
+                    .collect::<Vec<_>>()
+            };
+            for color in [1, 42, 255] {
+                assert_eq!(styles(color), styles(0), "width={width}, color={color}");
+            }
+        }
+    }
 }

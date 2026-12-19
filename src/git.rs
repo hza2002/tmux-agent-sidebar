@@ -631,4 +631,111 @@ mod tests {
         assert!(pr.is_none());
         assert_eq!(calls.get(), 1, "second call must hit the cached None");
     }
+
+    // Never inherit a caller's repository, index, templates or hooks when
+    // preparing an on-disk fixture. Queries still exercise the real reader.
+    fn fixture_git(root: &str, args: &[&str]) {
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(std::env::var_os(key).is_none(), "unset {key} for Git tests");
+        }
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+    }
+
+    #[test]
+    fn property_unstaged_status_keeps_the_empty_index_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        fixture_git(root, &["init", "-q"]);
+        let names = ["a", "README.md", "two words"];
+        for name in names {
+            std::fs::write(dir.path().join(name), "base").unwrap();
+        }
+        fixture_git(root, &["add", "."]);
+        fixture_git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        for name in names {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "modified").unwrap();
+            for flag in ["M", "D"] {
+                if flag == "D" {
+                    std::fs::remove_file(&file).unwrap();
+                }
+                let status = run_git(root, &["status", "--short", "--", name]).unwrap();
+                assert_eq!(
+                    status.get(..3),
+                    Some(format!(" {flag} ").as_str()),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn property_diff_counts_do_not_alias_across_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        fixture_git(root, &["init", "-q"]);
+        let mut counts = Vec::new();
+        for i in 0..6 {
+            let sub = dir.path().join(format!("d{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..4 {
+                // Git lists these paths in lexicographic order. Every basename
+                // occurs in every directory, with a different number of lines.
+                let count = (i + j) % 6;
+                std::fs::write(sub.join(format!("f{j}.rs")), "line\n".repeat(count)).unwrap();
+                counts.push(count);
+            }
+        }
+        fixture_git(root, &["add", "."]);
+        let data = fetch_git_data(root);
+        let additions: Vec<_> = data
+            .staged_files
+            .iter()
+            .map(|entry| entry.additions)
+            .collect();
+        assert_eq!(additions, counts);
+    }
+
+    #[test]
+    fn property_status_polling_leaves_the_index_unchanged() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let file = dir.path().join("tracked");
+        fs::write(&file, "same data").unwrap();
+        fixture_git(root, &["init", "-q"]);
+        fixture_git(root, &["add", "tracked"]);
+        let index = dir.path().join(".git/index");
+        let before = fs::read(&index).unwrap();
+        for seconds in [1_600_000_000, 1_700_000_000, 1_750_000_000] {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            fs::File::open(&file).unwrap().set_modified(time).unwrap();
+            assert!(run_git(root, &["status", "--short"]).is_some());
+            assert_eq!(fs::read(&index).unwrap(), before, "mtime={seconds}");
+        }
+    }
 }

@@ -1468,4 +1468,26 @@ mod tests {
             "waiting uses the long fallback interval"
         );
     }
+
+    #[test]
+    fn property_activity_cache_observes_each_append_with_a_fixed_timestamp() {
+        use std::io::Write;
+
+        let mut state = AppState::new("%sidebar".into());
+        let id = format!("%fixed-clock-{}", std::process::id());
+        state.focus_state.focused_pane_id = Some(id.clone());
+        let path = activity::log_file_path(&id);
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let _cleanup = scopeguard::guard(path, |path| {
+            let _ = std::fs::remove_file(path);
+        });
+        let fixed = file.metadata().unwrap().modified().unwrap();
+        for len in 1..=16 {
+            let label = "x".repeat(len);
+            writeln!(file, "12:00|Bash|{label}").unwrap();
+            file.set_modified(fixed).unwrap();
+            state.refresh_activity_log();
+            assert_eq!(state.activity.entries[0].label, label, "append {len}");
+        }
+    }
 }

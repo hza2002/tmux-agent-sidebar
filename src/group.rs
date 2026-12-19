@@ -919,4 +919,24 @@ mod tests {
         let names: Vec<&str> = groups.iter().map(|group| group.name.as_str()).collect();
         assert_eq!(names, vec!["newer", "older"]);
     }
+
+    #[test]
+    fn property_repo_order_is_independent_of_encounter_order_for_tied_priorities() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["alpha", "Bravo", "charlie"];
+        for first in 0..3 {
+            for step in [1, 2] {
+                let panes = (0..3)
+                    .map(|i| {
+                        let name = names[(first + i * step) % 3];
+                        test_pane(&format!("%{i}"), root.path().join(name).to_str().unwrap())
+                    })
+                    .collect();
+                let session = test_session(vec![test_window(panes, true)]);
+                let groups = group_panes_by_repo(&[session]);
+                let order: Vec<_> = groups.iter().map(|g| g.name.as_str()).collect();
+                assert_eq!(order, names, "first={first}, step={step}");
+            }
+        }
+    }
 }
