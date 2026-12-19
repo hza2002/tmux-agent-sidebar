@@ -58,21 +58,40 @@ pub(super) fn draw_activity_content(frame: &mut Frame, state: &mut AppState, inn
         return;
     }
 
-    let content = content(state, inner.width as usize);
-
-    state.activity.scroll.total_lines = content.lines.len();
+    let width = inner.width as usize;
+    let mut selected = selected_lines(state, width);
+    state.activity.scroll.total_lines =
+        state.activity.entries.len() + selected.len().saturating_sub(1);
     state.activity.scroll.visible_height = inner.height as usize;
     // The cursor anchors the view: the highlighted entry is always on screen,
     // which is what makes `y` copy the command the reader is looking at.
-    scroll_cursor_into_view(state, &content);
+    scroll_cursor_into_view(state, selected.len());
     // Clamp `offset` to the new total/visible. When entries shrink
     // (focus change, log trim) the stale offset would otherwise produce
     // an empty or over-scrolled paragraph.
     state.activity.scroll.scroll(0);
 
-    let scroll_offset = state.activity.scroll.offset as u16;
-    let paragraph = Paragraph::new(content.lines).scroll((scroll_offset, 0));
-    frame.render_widget(paragraph, inner);
+    // The first visible row is at or before the selection. Each earlier
+    // entry takes one row, so the offset is also the first entry index.
+    let mut builder = ActivityBuilder::new(width, &state.theme);
+    let scroll = &state.activity.scroll;
+    for (index, entry) in state
+        .activity
+        .entries
+        .iter()
+        .enumerate()
+        .skip(scroll.offset)
+    {
+        if builder.lines.len() >= scroll.visible_height {
+            break;
+        }
+        if index == state.activity.selected {
+            builder.lines.append(&mut selected);
+        } else {
+            builder.push_entry(entry, false);
+        }
+    }
+    frame.render_widget(Paragraph::new(builder.lines), inner);
 }
 
 /// Rows the activity tab wants in its content area at `inner_w`.
@@ -80,59 +99,33 @@ pub(super) fn content_height(state: &AppState, inner_w: usize) -> u16 {
     if state.activity.entries.is_empty() {
         return 1;
     }
-    content(state, inner_w).lines.len() as u16
+    (state.activity.entries.len() + selected_lines(state, inner_w).len().saturating_sub(1)) as u16
 }
 
-/// The rendered block: the lines plus the entry each line belongs to, which is
-/// what lets the cursor scroll itself into view.
-struct ActivityContent {
-    lines: Vec<Line<'static>>,
-    entry_of_line: Vec<usize>,
-}
-
-/// Build the activity block at `inner_w`, without rendering. Split out so the
-/// tab band can size itself to its content before it draws.
-///
-/// One row per entry, except the entry the cursor is on: that one wraps as far
-/// as it needs to, so the command being read is shown in full without every
-/// other entry paying for it. It wraps whether or not the sidebar has the
-/// keyboard — the point of the cursor is that it marks what is being read, and
-/// reading a log is not something that only happens while the block is focused.
-fn content(state: &AppState, inner_w: usize) -> ActivityContent {
-    // One column belongs to the cursor for every row, so the entries line up.
-    let text_w = inner_w.saturating_sub(CURSOR_COLUMN);
-    ActivityBuilder::new(text_w, state.activity.selected, &state.theme)
-        .build(&state.activity.entries)
+/// Only the cursor entry wraps. Measuring the band never needs to parse
+/// or highlight any of the other commands.
+fn selected_lines(state: &AppState, inner_w: usize) -> Vec<Line<'static>> {
+    let mut builder = ActivityBuilder::new(inner_w, &state.theme);
+    if let Some(entry) = state.activity.entries.get(state.activity.selected) {
+        builder.push_entry(entry, true);
+    }
+    builder.lines
 }
 
 /// Accumulates the rows of one block. The builder carries the state every row
 /// shares so `push_entry` stays about the entry it is laying out.
 struct ActivityBuilder<'a> {
     lines: Vec<Line<'static>>,
-    entry_of_line: Vec<usize>,
     width: usize,
-    selected: usize,
     theme: &'a ColorTheme,
 }
 
 impl<'a> ActivityBuilder<'a> {
-    fn new(width: usize, selected: usize, theme: &'a ColorTheme) -> Self {
+    fn new(inner_w: usize, theme: &'a ColorTheme) -> Self {
         Self {
             lines: Vec::new(),
-            entry_of_line: Vec::new(),
-            width,
-            selected,
+            width: inner_w.saturating_sub(CURSOR_COLUMN),
             theme,
-        }
-    }
-
-    fn build(mut self, entries: &[ActivityEntry]) -> ActivityContent {
-        for (index, entry) in entries.iter().enumerate() {
-            self.push_entry(index, entry);
-        }
-        ActivityContent {
-            lines: self.lines,
-            entry_of_line: self.entry_of_line,
         }
     }
 
@@ -143,8 +136,7 @@ impl<'a> ActivityBuilder<'a> {
     /// away from the thing being read; a file tool's label is a basename, where
     /// the tool name is the only thing that says whether it was read or
     /// written. Gaps are single spaces: nothing is padded into columns.
-    fn push_entry(&mut self, index: usize, entry: &ActivityEntry) {
-        let selected = index == self.selected;
+    fn push_entry(&mut self, entry: &ActivityEntry, selected: bool) {
         let mut prefix: Vec<Span<'static>> = vec![Span::styled(
             entry.timestamp.clone(),
             Style::default().fg(self.theme.activity_timestamp),
@@ -175,14 +167,14 @@ impl<'a> ActivityBuilder<'a> {
         if wrapped.is_empty() {
             let mut spans = vec![cursor_span(selected, self.theme)];
             spans.extend(prefix);
-            self.push_line(spans, index);
+            self.lines.push(Line::from(spans));
             return;
         }
 
         for (line_index, mut chunk) in wrapped.into_iter().enumerate() {
             let mut spans = vec![cursor_span(selected, self.theme)];
             if line_index == 0 {
-                spans.extend(prefix.clone());
+                spans.append(&mut prefix);
             } else {
                 // A wrap can land on a space; drop it so continuation rows
                 // start on the text instead of one column in.
@@ -193,39 +185,22 @@ impl<'a> ActivityBuilder<'a> {
                 }
             }
             spans.extend(chunk);
-            self.push_line(spans, index);
+            self.lines.push(Line::from(spans));
         }
-    }
-
-    fn push_line(&mut self, spans: Vec<Span<'static>>, index: usize) {
-        self.lines.push(Line::from(spans));
-        self.entry_of_line.push(index);
     }
 }
 
 /// Scroll so the whole cursor entry is inside the viewport, mirroring how the
 /// agent list keeps its selected pane visible.
-fn scroll_cursor_into_view(state: &mut AppState, content: &ActivityContent) {
+fn scroll_cursor_into_view(state: &mut AppState, selected_height: usize) {
     let visible = state.activity.scroll.visible_height;
-    if visible == 0 {
+    if visible == 0 || selected_height == 0 {
         return;
     }
-    let selected = state.activity.selected;
-    let mut first: Option<usize> = None;
-    let mut last: Option<usize> = None;
-    for (line, entry) in content.entry_of_line.iter().enumerate() {
-        if *entry == selected {
-            if first.is_none() {
-                first = Some(line);
-            }
-            last = Some(line);
-        }
-    }
-    let (Some(first), Some(last)) = (first, last) else {
-        return;
-    };
+    let first = state.activity.selected;
+    let end = first + selected_height;
     let offset = state.activity.scroll.offset;
-    if last - first + 1 >= visible {
+    if selected_height >= visible {
         // The cursor entry is taller than the viewport, so both ends cannot be
         // shown. Align its head: the head is where the command starts being
         // read, and the tail-aligned alternative ("scroll it into view" applied
@@ -234,8 +209,8 @@ fn scroll_cursor_into_view(state: &mut AppState, content: &ActivityContent) {
         state.activity.scroll.offset = first;
     } else if first < offset {
         state.activity.scroll.offset = first.saturating_sub(1);
-    } else if last >= offset + visible {
-        state.activity.scroll.offset = (last + 1).saturating_sub(visible);
+    } else if end > offset + visible {
+        state.activity.scroll.offset = end - visible;
     }
 }
 
