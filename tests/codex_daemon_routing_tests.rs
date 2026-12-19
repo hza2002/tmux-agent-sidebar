@@ -31,14 +31,20 @@ impl Server {
             .unwrap();
         let socket = root.path().join("tmux");
         let fake = root.path().join("codex");
-        std::fs::copy("/bin/sleep", &fake).unwrap();
+        // A multicall /bin/sleep can dispatch on argv[0] and exit when renamed.
+        // Use the test binary for both idle clients and native hook workers.
+        std::fs::copy(std::env::current_exe().unwrap(), &fake).unwrap();
         let mut server = Self {
             root,
             socket,
             first: String::new(),
             second: String::new(),
         };
-        let cmd = format!("exec {} 120", fake.display());
+        let cmd = format!(
+            "exec env -u SIDEBAR_CODEX_CONTROL_SOCKET SIDEBAR_ROUTING_NATIVE_WORKER_ROOT={} {} idle_tui_worker --exact --ignored",
+            server.root.path().display(),
+            fake.display()
+        );
         server.first = server.read(&[
             "-f",
             "/dev/null",
@@ -554,6 +560,13 @@ fn guarded_worker_root() -> Option<PathBuf> {
     assert!(std::env::var_os("SIDEBAR_CODEX_CONTROL_SOCKET").is_none());
     Some(root)
 }
+#[test]
+#[ignore = "subprocess-only idle TUI worker"]
+fn idle_tui_worker() {
+    if guarded_worker_root().is_some() {
+        thread::sleep(Duration::from_secs(120));
+    }
+}
 fn native_worker() {
     let Some(root) = guarded_worker_root() else {
         return;
@@ -600,10 +613,7 @@ fn r#exec() {
 }
 
 fn start_native_worker(server: &Server, worker: &str) -> Value {
-    let native = server.root.path().join("native");
-    std::fs::create_dir(&native).unwrap();
-    let binary = native.join("codex");
-    std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+    let binary = server.root.path().join("codex");
     let command = format!(
         "exec env -u SIDEBAR_CODEX_CONTROL_SOCKET TMUX={},0,0 TMUX_PANE={} SIDEBAR_ROUTING_NATIVE_WORKER_ROOT={} TMUX_AGENT_ACTIVITY_DIR={} TMPDIR={} {} {} --exact --ignored --nocapture",
         server.socket.display(),
