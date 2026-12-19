@@ -112,11 +112,21 @@ test('sender deduplicates unchanged bursts, bounds queue, retries only latest an
   assert.equal(f.calls[1].options.shell,false); assert.equal(f.calls[1].options.detached,true); f.calls[1].c.emit('close',2);
   s.publish({status:'idle'}); await sleep(5); assert.equal(f.calls.length,2);
 });
-test('sender timeout kills child and release wins over pending work', async () => {
-  const f=fakeSpawn(),s=sender('/binary',{}, {spawnProcess:f.spawn,delay:1,retry:[2],timeout:10});
-  s.publish({status:'running'}); await sleep(20); assert.equal(f.calls[0].c.killed,true);
-  s.dispose({status:'idle'}); await sleep(20);
-  assert.equal(f.calls.at(-1).c.payload.status,'release'); f.calls.at(-1).c.emit('close',2);
+test('sender timeout kills child and release wins over pending work', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const f = fakeSpawn();
+  const s = sender('/binary', {}, {spawnProcess:f.spawn, delay:1, retry:[2], timeout:10});
+  s.publish({status:'running'});
+  t.mock.timers.tick(1); // Start the child after the publish delay.
+  t.mock.timers.tick(9);
+  assert.equal(f.calls[0].c.killed, undefined);
+  t.mock.timers.tick(1);
+  assert.equal(f.calls[0].c.killed, true);
+  s.dispose({status:'idle'});
+  assert.equal(f.calls[1].c.payload.status, 'release');
+  f.calls[1].c.emit('close', 2);
+  t.mock.timers.tick(20);
+  assert.equal(f.calls.length, 2, 'no retry after release');
 });
 test('disposal tries release once when the sidebar binary is unavailable', async () => {
   const f = fakeSpawn();

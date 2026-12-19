@@ -82,6 +82,12 @@ Update `docs/state-management.md` when scope or cadence changes.
 ### `src/tmux/query.rs`
 
 Owns the single bulk tmux query and conversion into typed pane/session data.
+The [staged refresh](../decisions/2026-12-19-refresh-snapshot.md) shares one
+decoded inventory among title observation, binding validation and grouping
+into sessions. The legacy rollout path shares the same validation rules.
+In `focus` mode the unfiltered rows also supply window and active pane
+observations. Ambiguous, incomplete and linked inventories retain targeted
+probes. The active path for Git is always the raw pane path.
 
 Invariants:
 
@@ -116,6 +122,9 @@ cleanup tests.
 ### `src/group.rs`, `src/state/filter.rs`, and `src/state/popup.rs`
 
 Own repository identity, workflow priority, filtering, and repo selection.
+Resolve base Git facts once per path for the current tick. Only `parallel`
+allows concurrent grouping lookups (up to four, including the caller).
+Project groups in original pane order and apply hook overrides per pane.
 
 Invariants:
 

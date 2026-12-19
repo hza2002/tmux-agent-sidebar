@@ -124,7 +124,7 @@ fn q(field: &str) -> String {
 
 type SessionMap = indexmap::IndexMap<String, indexmap::IndexMap<String, WindowInfo>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct StaleCodexBinding {
     pane: String,
     pid: String,
@@ -134,23 +134,23 @@ struct StaleCodexBinding {
     client: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct CodexTitleObservation {
     pub(crate) daemon_client: bool,
     pub(crate) unavailable: bool,
 }
 
 fn codex_title_unavailable(
-    output: &str,
+    rows: impl Iterator<Item = impl AsRef<[String]>>,
     processes: Option<&ProcessSnapshot>,
 ) -> CodexTitleObservation {
     let Some(processes) = processes else {
         return CodexTitleObservation::default();
     };
     let mut observed = CodexTitleObservation::default();
-    for line in output.lines() {
-        let parts = split_tmux_fields(line, '|');
+    for parts in rows {
         let fields = parts
+            .as_ref()
             .get(session_line_field::PANE_LINE_OFFSET..)
             .unwrap_or_default();
         let Some(pid) = fields
@@ -208,32 +208,43 @@ fn reject_stale_codex_bindings(
     let mut stale = Vec::new();
     for line in output.lines() {
         let parts = split_tmux_fields(line, '|');
-        let fields = parts
-            .get(session_line_field::PANE_LINE_OFFSET..)
-            .unwrap_or_default();
-        if fields
-            .get(pane_line_field::AGENT)
-            .is_some_and(|agent| agent == "codex")
-            && fields
-                .get(pane_line_field::CODEX_ROUTING)
-                .is_some_and(|mode| mode == "title-v1")
-            && !binding_valid(fields, processes)
-        {
-            if fields.len() > pane_line_field::COMPLETED_TURN_ID && processes.is_some() {
-                stale.push(StaleCodexBinding {
-                    pane: fields[pane_line_field::PANE_ID].clone(),
-                    pid: fields[pane_line_field::PANE_PID].clone(),
-                    session: fields[pane_line_field::SESSION_ID].clone(),
-                    turn: fields[pane_line_field::TURN_ID].clone(),
-                    completed: fields[pane_line_field::COMPLETED_TURN_ID].clone(),
-                    client: fields[pane_line_field::CODEX_CLIENT_PID].clone(),
-                });
-            }
-        } else {
+        if keep_binding(&parts, processes, &mut stale) {
             kept.push(line);
         }
     }
     (kept.join("\n"), stale)
+}
+
+fn keep_binding(
+    parts: &[String],
+    processes: Option<&ProcessSnapshot>,
+    stale: &mut Vec<StaleCodexBinding>,
+) -> bool {
+    let fields = parts
+        .get(session_line_field::PANE_LINE_OFFSET..)
+        .unwrap_or_default();
+    if fields
+        .get(pane_line_field::AGENT)
+        .is_some_and(|agent| agent == "codex")
+        && fields
+            .get(pane_line_field::CODEX_ROUTING)
+            .is_some_and(|mode| mode == "title-v1")
+        && !binding_valid(fields, processes)
+    {
+        if fields.len() > pane_line_field::COMPLETED_TURN_ID && processes.is_some() {
+            stale.push(StaleCodexBinding {
+                pane: fields[pane_line_field::PANE_ID].clone(),
+                pid: fields[pane_line_field::PANE_PID].clone(),
+                session: fields[pane_line_field::SESSION_ID].clone(),
+                turn: fields[pane_line_field::TURN_ID].clone(),
+                completed: fields[pane_line_field::COMPLETED_TURN_ID].clone(),
+                client: fields[pane_line_field::CODEX_CLIENT_PID].clone(),
+            });
+        }
+        false
+    } else {
+        true
+    }
 }
 
 fn cleanup_stale_codex_binding(candidate: &StaleCodexBinding) {
@@ -306,46 +317,167 @@ fn cleanup_context_unchanged(candidate: &StaleCodexBinding, fields: &[String]) -
 /// (plus one optional `ps` call for process-backed agent checks), instead of
 /// N+1 subprocess invocations.
 pub fn query_sessions() -> Vec<SessionInfo> {
-    query_sessions_with_process_snapshot()
-        .map(|(sessions, _, _)| sessions)
+    query_inventory(InventoryQuery::Legacy)
+        .map(|inventory| inventory.sessions)
         .unwrap_or_default()
 }
 
-pub(crate) fn query_sessions_with_process_snapshot() -> Option<(
-    Vec<SessionInfo>,
-    Option<ProcessSnapshot>,
-    CodexTitleObservation,
-)> {
-    let pane_format = pane_format();
-    let all_panes_output = run_tmux(&["list-panes", "-a", "-F", &pane_format])?;
-
-    // Include unregistered clients in prerequisite observations, reusing one ps snapshot.
-    let process_snapshot = ProcessSnapshot::scan();
-    let unavailable_title = codex_title_unavailable(&all_panes_output, process_snapshot.as_ref());
-    let (all_panes_output, stale) =
-        reject_stale_codex_bindings(&all_panes_output, process_snapshot.as_ref());
-    for candidate in stale {
-        cleanup_stale_codex_binding(&candidate);
-    }
-    let sessions_map = build_session_hierarchy(&all_panes_output, process_snapshot.as_ref());
-    Some((
-        finalize_sessions(sessions_map),
-        process_snapshot,
-        unavailable_title,
-    ))
+#[derive(Clone, Copy)]
+pub(crate) enum InventoryQuery<'a> {
+    Legacy,
+    Snapshot,
+    Focus(&'a str),
 }
 
-/// Parse the raw `tmux list-panes` output into an indexed session→window→pane
-/// hierarchy.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SidebarFocus {
+    pub(crate) sidebar_focused: bool,
+    pub(crate) window_active: bool,
+    pub(crate) active_pane: Option<(String, String)>,
+}
+
+impl SidebarFocus {
+    pub(crate) fn probe(sidebar: &str) -> Self {
+        let (sidebar_focused, window_active, _, _) = super::get_sidebar_pane_info(sidebar);
+        Self {
+            sidebar_focused,
+            window_active,
+            active_pane: None,
+        }
+    }
+
+    // Use raw rows before agent filtering and PID deduplication. Linked
+    // windows can have multiple session-relative window_active values.
+    fn from_rows(rows: &[Vec<String>], sidebar: &str) -> Option<Self> {
+        use session_line_field::{PANE_LINE_OFFSET as OFFSET, WINDOW_ACTIVE, WINDOW_ID};
+        const ID: usize = OFFSET + pane_line_field::PANE_ID;
+        const ACTIVE: usize = OFFSET + pane_line_field::PANE_ACTIVE;
+        if sidebar.is_empty()
+            || rows
+                .iter()
+                .any(|row| row.len() < session_line_field::MIN_FIELDS)
+        {
+            return None;
+        }
+        let mut matches = rows.iter().filter(|row| row[ID] == sidebar);
+        let target = matches.next()?;
+        if matches.next().is_some() || target[WINDOW_ID].is_empty() {
+            return None;
+        }
+        let window_active = match target[WINDOW_ACTIVE].as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let mut active = None;
+        for row in rows
+            .iter()
+            .filter(|row| row[WINDOW_ID] == target[WINDOW_ID])
+        {
+            if row[WINDOW_ACTIVE] != target[WINDOW_ACTIVE] {
+                return None;
+            }
+            match row[ACTIVE].as_str() {
+                "0" => (),
+                "1" if active.is_none() => active = Some(row),
+                _ => return None,
+            }
+        }
+        let active = active?;
+        let sidebar_focused = active[ID] == sidebar;
+        let active_pane = if window_active && !sidebar_focused {
+            let path = &active[OFFSET + pane_line_field::PANE_CURRENT_PATH];
+            if active[ID].is_empty() || path.is_empty() {
+                return None;
+            }
+            Some((active[ID].clone(), path.clone()))
+        } else {
+            None
+        };
+        Some(Self {
+            sidebar_focused,
+            window_active,
+            active_pane,
+        })
+    }
+}
+
+pub(crate) struct PaneInventory {
+    pub(crate) focus: Option<SidebarFocus>,
+    pub(crate) sessions: Vec<SessionInfo>,
+    pub(crate) processes: Option<ProcessSnapshot>,
+    pub(crate) titles: CodexTitleObservation,
+}
+
+pub(crate) fn query_inventory(query: InventoryQuery<'_>) -> Option<PaneInventory> {
+    let output = run_tmux(&["list-panes", "-a", "-F", &pane_format()])?;
+    let processes = ProcessSnapshot::scan();
+    let (sessions, titles, focus) = project_inventory(
+        &output,
+        processes.as_ref(),
+        query,
+        cleanup_stale_codex_binding,
+    );
+    Some(PaneInventory {
+        focus,
+        sessions,
+        processes,
+        titles,
+    })
+}
+
+fn decode_rows(output: &str) -> impl Iterator<Item = Vec<String>> {
+    output.lines().map(|line| split_tmux_fields(line, '|'))
+}
+
+fn project_inventory(
+    output: &str,
+    processes: Option<&ProcessSnapshot>,
+    query: InventoryQuery<'_>,
+    cleanup: impl FnMut(&StaleCodexBinding),
+) -> (
+    Vec<SessionInfo>,
+    CodexTitleObservation,
+    Option<SidebarFocus>,
+) {
+    if matches!(query, InventoryQuery::Legacy) {
+        let titles = codex_title_unavailable(decode_rows(output), processes);
+        let (kept, stale) = reject_stale_codex_bindings(output, processes);
+        stale.iter().for_each(cleanup);
+        return (
+            finalize_sessions(build_session_hierarchy(decode_rows(&kept), processes)),
+            titles,
+            None,
+        );
+    }
+
+    // Observe even unregistered clients. Reject routed bindings before PID
+    // deduplication, and finish their guarded cleanup before pane parsing.
+    let mut rows: Vec<_> = decode_rows(output).collect();
+    let focus = match query {
+        InventoryQuery::Focus(sidebar) => SidebarFocus::from_rows(&rows, sidebar),
+        _ => None,
+    };
+    let titles = codex_title_unavailable(rows.iter(), processes);
+    let mut stale = Vec::new();
+    rows.retain(|row| keep_binding(row, processes, &mut stale));
+    stale.iter().for_each(cleanup);
+    (
+        finalize_sessions(build_session_hierarchy(rows.into_iter(), processes)),
+        titles,
+        focus,
+    )
+}
+
+/// Build the indexed session → window → pane hierarchy in tmux order.
 fn build_session_hierarchy(
-    all_panes_output: &str,
+    rows: impl Iterator<Item = Vec<String>>,
     process_snapshot: Option<&ProcessSnapshot>,
 ) -> SessionMap {
     let mut sessions_map: SessionMap = indexmap::IndexMap::new();
     let mut seen_pids: HashSet<u32> = HashSet::new();
 
-    for line in all_panes_output.lines() {
-        let parts = split_tmux_fields(line, '|');
+    for parts in rows {
         if parts.len() < session_line_field::MIN_FIELDS {
             continue;
         }
@@ -812,7 +944,7 @@ mod tests {
         );
 
         let sessions = finalize_sessions(build_session_hierarchy(
-            &format!("{codex_line}\n{kimi_line}"),
+            decode_rows(&format!("{codex_line}\n{kimi_line}")),
             Some(&snapshot),
         ));
 
@@ -1516,7 +1648,7 @@ mod tests {
         let line_d = make_full_pane_line("grouped", 0);
 
         let input = format!("{line_a}\n{line_b}\n{line_c}\n{line_d}");
-        let sessions_map = build_session_hierarchy(&input, None);
+        let sessions_map = build_session_hierarchy(decode_rows(&input), None);
         let sessions = finalize_sessions(sessions_map);
 
         // Should produce two sessions: "primary" and "grouped"
@@ -1558,7 +1690,7 @@ mod tests {
         let mut fields: Vec<&str> = line.split('|').collect();
         fields[13] = "sidebar-slot";
 
-        let sessions = build_session_hierarchy(&fields.join("|"), None);
+        let sessions = build_session_hierarchy(decode_rows(&fields.join("|")), None);
         let sessions = finalize_sessions(sessions);
 
         assert!(sessions.is_empty());
@@ -1606,6 +1738,122 @@ mod tests {
     }
 
     #[test]
+    fn focus_uses_the_raw_pane_path_before_rejection_or_deduplication() {
+        let mut sidebar = split_tmux_fields(&make_full_pane_line("main", 1), '|');
+        sidebar[6] = "0".into();
+        sidebar[13] = "sidebar".into();
+        let mut stale = split_tmux_fields(&routed_line("stale", "title-v1"), '|');
+        stale[0] = "main".into();
+        stale[4] = "1".into();
+        stale[6] = "1".into();
+        stale[11] = r"/shell\ \|\ space".into();
+        stale[21] = "/hook".into();
+        let input = format!("{}\n{}", stale.join("|"), sidebar.join("|"));
+        let (sessions, _, focus) =
+            project_inventory(&input, None, InventoryQuery::Focus("%0"), |_| {
+                panic!("missing ps")
+            });
+        assert!(sessions.is_empty());
+        assert_eq!(
+            focus.unwrap().active_pane,
+            Some(("%R".into(), "/shell | space".into()))
+        );
+
+        let mut rows: Vec<_> = decode_rows(&input).collect();
+        for (index, value) in [(6, "0"), (6, "?"), (4, "0"), (11, ""), (14, "")] {
+            let old = std::mem::replace(&mut rows[0][index], value.into());
+            assert_eq!(SidebarFocus::from_rows(&rows, "%0"), None);
+            rows[0][index] = old;
+        }
+        rows[1][6] = "1".into();
+        assert_eq!(SidebarFocus::from_rows(&rows, "%0"), None);
+    }
+
+    #[test]
+    fn inventory_matches_legacy_before_and_after_binding_rejection() {
+        let valid = routed_line(ROUTED_ID, "title-v1");
+        let escaped = make_full_pane_line("other", 0).replace("/tmp", r"/repo\ with\ \|\\pipe");
+        let input = [
+            "short|row".into(),
+            routed_line("stale", "title-v1"),
+            valid.clone(),
+            valid.replace("session|", "linked|"),
+            routed_line("unknown", "").replace("|codex|", "||"),
+            escaped,
+            make_full_pane_line("other", 0),
+        ]
+        .join("\n");
+        for processes in [Some(&routed_processes()), None] {
+            let run = |query| {
+                let mut stale = Vec::new();
+                let projection =
+                    project_inventory(&input, processes, query, |row| stale.push(row.clone()));
+                (projection, stale)
+            };
+            let result = run(InventoryQuery::Snapshot);
+            assert_eq!(result, run(InventoryQuery::Legacy));
+            let ((sessions, titles, _), stale) = result;
+            assert_eq!(titles.unavailable, processes.is_some());
+            assert_eq!(stale.len(), usize::from(processes.is_some()));
+            assert_eq!(sessions.len(), if processes.is_some() { 2 } else { 1 });
+            let panes = &sessions.last().unwrap().windows[0].panes;
+            assert_eq!(panes.len(), 2);
+            assert_eq!(panes[0].path, r"/repo with |\pipe");
+        }
+    }
+
+    #[test]
+    #[ignore = "release measurement of inventory projection"]
+    fn inventory_projection_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut ps = String::new();
+        let mut output = String::new();
+        for pid in 1..=256 {
+            ps.push_str(&format!("{pid} 0 opencode opencode\n"));
+            let mut row = split_tmux_fields(&make_full_pane_line("main", pid), '|');
+            row.resize(37, String::new());
+            row[14] = format!("%{pid}");
+            row[15] = r"review\ a\ change\ \|\ check\ the\ tests".into();
+            output.push_str(&row.join("|"));
+            output.push('\n');
+        }
+        let processes = ProcessSnapshot::from_ps_output(&ps);
+        let run = |once| {
+            project_inventory(
+                &output,
+                Some(&processes),
+                if once {
+                    InventoryQuery::Snapshot
+                } else {
+                    InventoryQuery::Legacy
+                },
+                |_| panic!("stale"),
+            )
+        };
+        assert_eq!(run(false), run(true));
+        assert_eq!(run(true).0[0].windows[0].panes.len(), 256);
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..110 {
+            for once in [round % 2 == 0, round % 2 != 0] {
+                let start = Instant::now();
+                black_box(run(once));
+                if round >= 10 {
+                    times[usize::from(once)].push(start.elapsed());
+                }
+            }
+        }
+        for (mode, mut samples) in ["legacy", "snapshot"].into_iter().zip(times) {
+            samples.sort_unstable();
+            println!(
+                "{mode} rows=256 n=100 median={:?} p95={:?}",
+                samples[49], samples[94]
+            );
+        }
+    }
+
+    #[test]
     fn cleanup_cannot_erase_new_session_turn_or_client() {
         let line = routed_line("other", "title-v1");
         let (_, stale) = reject_stale_codex_bindings(&line, Some(&routed_processes()));
@@ -1629,11 +1877,20 @@ mod tests {
     fn title_notice_includes_unregistered_clients_and_excludes_daemons() {
         let mut fields = split_tmux_fields(&routed_line("missing", ""), '|');
         fields[9] = String::new();
-        assert!(codex_title_unavailable(&fields.join("|"), Some(&routed_processes())).unavailable);
+        assert!(
+            codex_title_unavailable(decode_rows(&fields.join("|")), Some(&routed_processes()))
+                .unavailable
+        );
         fields[29] = format!("{}... ⠋", &ROUTED_ID[..29]);
-        assert!(!codex_title_unavailable(&fields.join("|"), Some(&routed_processes())).unavailable);
+        assert!(
+            !codex_title_unavailable(decode_rows(&fields.join("|")), Some(&routed_processes()))
+                .unavailable
+        );
         fields[29] = String::new();
         fields[19] = "102".into();
-        assert!(!codex_title_unavailable(&fields.join("|"), Some(&routed_processes())).unavailable);
+        assert!(
+            !codex_title_unavailable(decode_rows(&fields.join("|")), Some(&routed_processes()))
+                .unavailable
+        );
     }
 }

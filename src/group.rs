@@ -2,10 +2,10 @@ use indexmap::IndexMap;
 use std::cmp::Reverse;
 
 use crate::git::run_git;
-use crate::tmux::PaneInfo;
+use crate::tmux::{PaneInfo, SessionInfo};
 
 /// Per-pane git metadata resolved from the pane's working directory.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PaneGitInfo {
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -14,7 +14,7 @@ pub struct PaneGitInfo {
 }
 
 /// A group of panes working in the same repository (or directory).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RepoGroup {
     /// Display name: repo directory basename, or raw path for non-git
     pub name: String,
@@ -199,28 +199,71 @@ where
     groups.sort_by_cached_key(|group| group_sort_key(group, &include));
 }
 
-/// Group all panes across all sessions by repo root and order them by the
-/// user's next action: urgent prompts, newly completed responses, ongoing
-/// work, then reviewed or parked panes. Each bucket is newest-first.
-pub fn group_panes_by_repo(sessions: &[crate::tmux::SessionInfo]) -> Vec<RepoGroup> {
-    let mut groups: IndexMap<String, RepoGroup> = IndexMap::new();
-    let mut git_cache: std::collections::HashMap<String, PaneGitInfo> =
-        std::collections::HashMap::new();
+/// Resolve each path once per refresh. Preserve encounter order even when
+/// multiple workers finish out of order. Hook overrides belong to panes.
+fn repo_facts(
+    sessions: &[SessionInfo],
+    parallel: bool,
+    resolve: impl Fn(&str) -> PaneGitInfo + Sync,
+) -> IndexMap<&str, PaneGitInfo> {
+    let mut facts = IndexMap::new();
+    for pane in sessions
+        .iter()
+        .flat_map(|s| &s.windows)
+        .flat_map(|w| &w.panes)
+    {
+        facts.entry(pane.path.as_str()).or_default();
+    }
+    let workers = facts.len().min(4);
+    if !parallel || workers < 2 {
+        for (path, info) in &mut facts {
+            *info = resolve(path);
+        }
+        return facts;
+    }
 
+    let queue = std::sync::Mutex::new(facts.iter_mut());
+    std::thread::scope(|scope| {
+        let worker = || loop {
+            // Release the lock before invoking Git.
+            let Some((path, info)) = queue.lock().unwrap().next() else {
+                break;
+            };
+            *info = resolve(path);
+        };
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, worker)
+                .is_err()
+            {
+                break; // The caller can always drain the remaining paths.
+            }
+        }
+        worker();
+    });
+    facts
+}
+
+pub fn group_panes_by_repo(sessions: &[SessionInfo]) -> Vec<RepoGroup> {
+    group_for_refresh(sessions, false)
+}
+
+pub(crate) fn group_for_refresh(sessions: &[SessionInfo], parallel: bool) -> Vec<RepoGroup> {
+    let facts = repo_facts(sessions, parallel, resolve_pane_git_info);
+    group_with_facts(sessions, &facts)
+}
+
+/// Project groups in pane order. The sort puts urgent prompts first, then
+/// completed responses, ongoing work and parked panes, newest first per tier.
+fn group_with_facts(
+    sessions: &[SessionInfo],
+    facts: &IndexMap<&str, PaneGitInfo>,
+) -> Vec<RepoGroup> {
+    let mut groups: IndexMap<String, RepoGroup> = IndexMap::new();
     for session in sessions {
         for window in &session.windows {
             for pane in &window.panes {
-                // Cache the base git info per path. `get` first avoids a key
-                // clone on cache hits; misses fall through to `insert` which
-                // owns the key plus the (expensive) git-command lookup.
-                let mut git_info = match git_cache.get(pane.path.as_str()) {
-                    Some(cached) => cached.clone(),
-                    None => {
-                        let resolved = resolve_pane_git_info(&pane.path);
-                        git_cache.insert(pane.path.clone(), resolved.clone());
-                        resolved
-                    }
-                };
+                let mut git_info = facts[pane.path.as_str()].clone();
 
                 // Override with hook-provided worktree info (Claude Code
                 // provides this; Codex does not, so the git-command base
@@ -416,6 +459,67 @@ mod tests {
         crate::tmux::SessionInfo {
             session_name: "main".into(),
             windows,
+        }
+    }
+
+    #[test]
+    fn parallel_resolution_is_bounded_and_deduplicates_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let panes = (0..64)
+            .map(|i| test_pane(&format!("%{i}"), &format!("/repo/{}", i % 16)))
+            .collect();
+        let sessions = [test_session(vec![test_window(panes, true)])];
+        let calls = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let facts = repo_facts(&sessions, true, |path| {
+            calls.fetch_add(1, SeqCst);
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::yield_now();
+            active.fetch_sub(1, SeqCst);
+            PaneGitInfo {
+                repo_root: Some(path.into()),
+                ..Default::default()
+            }
+        });
+        assert_eq!(calls.load(SeqCst), 16);
+        assert!((1..=4).contains(&peak.load(SeqCst)));
+        assert_eq!(facts.len(), 16);
+        for (path, fact) in facts {
+            assert_eq!(fact.repo_root.as_deref(), Some(path));
+        }
+    }
+
+    #[test]
+    fn parallel_grouping_preserves_worktrees_and_refreshes_branch_changes() {
+        let repo = fixture_repo();
+        let main = repo.path().to_str().unwrap();
+        let linked = repo.path().join("linked");
+        let linked = linked.to_str().unwrap();
+        fixture_git(repo.path(), &["worktree", "add", "--detach", linked]);
+        let mut override_pane = test_pane("%1", main);
+        override_pane.worktree.name = "hook".into();
+        override_pane.worktree.branch = "override".into();
+        let sessions = [test_session(vec![test_window(
+            vec![
+                override_pane,
+                test_pane("%2", main),
+                test_pane("%3", linked),
+                test_pane("%4", ""),
+                test_pane("%5", &format!("{main}/missing")),
+            ],
+            true,
+        )])];
+        for branch in ["first", "second"] {
+            fixture_git(repo.path(), &["checkout", "-qb", branch]);
+            let groups = group_for_refresh(&sessions, true);
+            assert_eq!(groups, group_panes_by_repo(&sessions));
+            let panes = &groups.iter().find(|g| g.panes.len() == 3).unwrap().panes;
+            assert_eq!(panes[0].1.worktree_name.as_deref(), Some("hook"));
+            assert_eq!(panes[0].1.branch.as_deref(), Some("override"));
+            assert_eq!(panes[1].1.branch.as_deref(), Some(branch));
+            assert!(!panes[1].1.is_worktree);
+            assert!(panes[2].1.is_worktree);
         }
     }
 

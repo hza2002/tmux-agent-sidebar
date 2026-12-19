@@ -15,6 +15,7 @@ Most options must be set **before** loading the plugin in your `tmux.conf`. Colo
 | `@sidebar_width`                 | `35`    | Target width in columns or as a percentage; applied at slot creation and after window-size changes                |
 | `@sidebar_position`              | `left`  | Initial placement (`left` or `right`) when creating a sidebar slot                      |
 | `@sidebar_idle_collapsed`        | `off`   | Remembered global idle-fold mode, toggled with `z`; read on startup and focus synchronization |
+| `@sidebar_refresh_mode` | `legacy` | Experimental. `snapshot` decodes each pane row once per refresh. `focus` also derives focus from the bulk query when unambiguous. `parallel` adds up to four concurrent Git lookups for grouping. Restart the sidebar after changing the option. |
 | `@sidebar_bottom_height`         | `0`     | Bottom panel height in lines (`0` hides it)                                              |
 | `@sidebar_auto_create`           | `off`   | Create the singleton sidebar when a new window opens and none exists (set `on` to enable) |
 | `@sidebar_auto_create_delay`     | `0`     | Seconds to defer auto-create after a window opens, so a declaratively-built window (e.g. tmuxinator's `select-layout`) finishes before the sidebar pane is injected; accepts fractional seconds. `0` keeps the create synchronous |

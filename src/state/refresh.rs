@@ -8,6 +8,27 @@ use crate::tmux::{self, PaneStatus, SessionInfo};
 
 use super::AppState;
 
+/// Cumulative rollout stages, selected once at sidebar startup.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshMode {
+    #[default]
+    Legacy,
+    Snapshot,
+    Focus,
+    Parallel,
+}
+
+impl RefreshMode {
+    pub(crate) fn from_option(value: Option<&str>) -> Self {
+        match value {
+            Some("snapshot") => Self::Snapshot,
+            Some("focus") => Self::Focus,
+            Some("parallel") => Self::Parallel,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskProgressDecision {
     Clear,
@@ -64,6 +85,7 @@ impl AppState {
         &mut self,
         sidebar_focused: bool,
         window_active: bool,
+        observed_focused_pane: Option<(String, String)>,
         mut sessions: Vec<SessionInfo>,
     ) {
         if self.quota_enabled {
@@ -79,11 +101,6 @@ impl AppState {
         }
         let was_sidebar_focused = self.focus_state.sidebar_focused;
         let previous_focused_pane_id = self.focus_state.focused_pane_id.clone();
-        let observed_focused_pane = if sidebar_focused || !window_active {
-            None
-        } else {
-            tmux::find_active_pane(&self.tmux_pane)
-        };
         if let Some((id, path)) = &observed_focused_pane {
             self.focus_state.focused_pane_id = Some(id.clone());
             self.focus_state.focused_pane_path = Some(path.clone());
@@ -100,7 +117,8 @@ impl AppState {
             },
         );
         self.focus_state.sidebar_focused = sidebar_focused;
-        self.repo_groups = crate::group::group_panes_by_repo(&sessions);
+        self.repo_groups =
+            crate::group::group_for_refresh(&sessions, self.refresh_mode == RefreshMode::Parallel);
         // Fresh query panes have no file-scanned title. Reapply the cached map
         // every snapshot, not just once after each 10-second scan.
         self.refresh_session_names();
@@ -243,29 +261,46 @@ impl AppState {
     /// Returns whether the sidebar's window is the active tmux window.
     pub fn refresh(&mut self) -> bool {
         self.refresh_now();
-        let (focused, window_active, _, _) = tmux::get_sidebar_pane_info(&self.tmux_pane);
-        if let Some((mut sessions, mut process_snapshot, unavailable_title)) =
-            tmux::query_sessions_with_process_snapshot()
-        {
+        let probe = || tmux::SidebarFocus::probe(&self.tmux_pane);
+        let (query, initial) = match self.refresh_mode {
+            RefreshMode::Legacy => (tmux::InventoryQuery::Legacy, Some(probe())),
+            RefreshMode::Snapshot => (tmux::InventoryQuery::Snapshot, Some(probe())),
+            RefreshMode::Focus | RefreshMode::Parallel => {
+                (tmux::InventoryQuery::Focus(&self.tmux_pane), None)
+            }
+        };
+        let mut inventory = tmux::query_inventory(query);
+        let mut focus = initial
+            .or_else(|| inventory.as_mut()?.focus.take())
+            .unwrap_or_else(probe);
+        if let Some(inventory) = inventory {
+            let mut sessions = inventory.sessions;
+            let mut process_snapshot = inventory.processes;
             self.update_codex_title_notice(
-                unavailable_title.daemon_client,
-                unavailable_title.unavailable,
+                inventory.titles.daemon_client,
+                inventory.titles.unavailable,
             );
             self.sweep_dead_bg_shells_if_due(&mut sessions, &mut process_snapshot);
             if let Some(process_snapshot) =
                 self.refresh_port_data(&sessions, process_snapshot.as_ref())
             {
-                let sessions = Self::filter_sessions_to_live_agent_panes(
+                sessions = Self::filter_sessions_to_live_agent_panes(
                     sessions,
                     &process_snapshot.live_agent_panes,
                 );
-                self.apply_session_snapshot(focused, window_active, sessions);
-            } else {
-                self.apply_session_snapshot(focused, window_active, sessions);
             }
+            if focus.window_active && !focus.sidebar_focused && focus.active_pane.is_none() {
+                focus.active_pane = tmux::find_active_pane(&self.tmux_pane);
+            }
+            self.apply_session_snapshot(
+                focus.sidebar_focused,
+                focus.window_active,
+                focus.active_pane,
+                sessions,
+            );
         }
         self.refresh_activity_data();
-        window_active
+        focus.window_active
     }
 
     /// Cache a completed native-title scan and update the current pane rows.
@@ -593,6 +628,22 @@ mod tests {
     use super::*;
     use crate::tmux::{AgentType, PaneInfo, PaneStatus, SessionInfo, WindowInfo, test_pane};
 
+    #[test]
+    fn refresh_requires_an_explicit_mode() {
+        assert_eq!(RefreshMode::from_option(Some("focus")), RefreshMode::Focus);
+        assert_eq!(
+            RefreshMode::from_option(Some("parallel")),
+            RefreshMode::Parallel
+        );
+        for value in [None, Some("legacy"), Some(""), Some("snapshots")] {
+            assert_eq!(RefreshMode::from_option(value), RefreshMode::Legacy);
+        }
+        assert_eq!(
+            RefreshMode::from_option(Some("snapshot")),
+            RefreshMode::Snapshot
+        );
+    }
+
     fn test_session(panes: Vec<PaneInfo>) -> Vec<SessionInfo> {
         vec![SessionInfo {
             session_name: "main".into(),
@@ -618,6 +669,34 @@ mod tests {
 
     fn process_snapshot(ps_out: &str) -> ProcessSnapshot {
         ProcessSnapshot::from_ps_output(ps_out)
+    }
+
+    #[test]
+    fn snapshot_focus_drives_response_review_and_retains_the_raw_git_target() {
+        let _guard = tmux::test_mock::install();
+        let mut state = AppState::new("%0".into());
+        state.refresh_mode = RefreshMode::Focus;
+        let mut pane = test_pane("%1");
+        pane.pane_active = true;
+        pane.status = PaneStatus::Waiting;
+        pane.wait_reason = tmux::WAIT_REASON_RESPONSE_READY.into();
+        tmux::test_mock::set("%1", tmux::PANE_STATUS, "waiting");
+        tmux::test_mock::set("%1", tmux::PANE_WAIT_REASON, &pane.wait_reason);
+        state.apply_session_snapshot(
+            false,
+            true,
+            Some(("%1".into(), "/shell".into())),
+            test_session(vec![pane]),
+        );
+        let mut pane = state.pane_by_id("%1").unwrap().clone();
+        assert_eq!(pane.wait_reason, tmux::WAIT_REASON_RESPONSE_REVIEWING);
+        pane.pane_active = false;
+        state.apply_session_snapshot(true, true, None, test_session(vec![pane]));
+        assert_eq!(state.pane_by_id("%1").unwrap().status, PaneStatus::Idle);
+        assert_eq!(
+            state.focus_state.focused_pane_path.as_deref(),
+            Some("/shell")
+        );
     }
 
     #[test]
@@ -1220,6 +1299,7 @@ mod tests {
             state.apply_session_snapshot(
                 false,
                 true,
+                None,
                 test_session(vec![pane_with_session("%1", "sess-a"), opencode.clone()]),
             );
             let names: HashMap<_, _> = state
@@ -1280,7 +1360,7 @@ mod tests {
         assert_eq!(state.repo_groups[0].panes[0].0.session_name, "Old topic");
 
         let next_sessions = test_session(vec![pane_with_session("%1", "sess-new")]);
-        state.apply_session_snapshot(false, true, next_sessions);
+        state.apply_session_snapshot(false, true, None, next_sessions);
 
         assert_eq!(state.repo_groups[0].panes[0].0.session_name, "New topic");
     }
@@ -1322,7 +1402,7 @@ mod tests {
             let mut pane = pane_with_session("%1", "session");
             pane.agent = agent;
             pane.status_changed_at = Some(42);
-            state.apply_session_snapshot(false, true, test_session(vec![pane.clone()]));
+            state.apply_session_snapshot(false, true, None, test_session(vec![pane.clone()]));
             assert_eq!(
                 state.usage.activity.take(),
                 source.map(|source| vec![SessionActivity {
@@ -1331,10 +1411,10 @@ mod tests {
                     active: true,
                 }])
             );
-            state.apply_session_snapshot(false, true, test_session(vec![pane.clone()]));
+            state.apply_session_snapshot(false, true, None, test_session(vec![pane.clone()]));
             assert!(state.usage.activity.take().is_none());
             pane.status = PaneStatus::Idle;
-            state.apply_session_snapshot(false, true, test_session(vec![pane]));
+            state.apply_session_snapshot(false, true, None, test_session(vec![pane]));
             assert_eq!(
                 state.usage.activity.take(),
                 source.map(|source| vec![SessionActivity {
@@ -1358,11 +1438,17 @@ mod tests {
         state.apply_session_snapshot(
             false,
             true,
+            None,
             test_session(vec![active.clone(), duplicate.clone()]),
         );
 
         active.status = PaneStatus::Idle;
-        state.apply_session_snapshot(false, true, test_session(vec![duplicate, active.clone()]));
+        state.apply_session_snapshot(
+            false,
+            true,
+            None,
+            test_session(vec![duplicate, active.clone()]),
+        );
         let updates = state.usage.activity.take().unwrap();
         assert_eq!(updates.len(), 1);
         assert!(updates[0].active);
@@ -1370,10 +1456,11 @@ mod tests {
         // Another session is selected and a short turn finishes while the
         // worker is busy. Both sessions still receive their final check.
         let new = pane_with_session("%1", "new");
-        state.apply_session_snapshot(false, true, test_session(vec![new.clone()]));
+        state.apply_session_snapshot(false, true, None, test_session(vec![new.clone()]));
         state.apply_session_snapshot(
             false,
             true,
+            None,
             test_session(vec![PaneInfo {
                 status: PaneStatus::Idle,
                 ..new
@@ -1394,7 +1481,7 @@ mod tests {
         let mut same = pane_with_session("%1", "new");
         same.status = PaneStatus::Idle;
         same.status_changed_at = Some(100);
-        state.apply_session_snapshot(false, true, test_session(vec![same]));
+        state.apply_session_snapshot(false, true, None, test_session(vec![same]));
         let updates = state.usage.activity.take().unwrap();
         assert_eq!(updates.len(), 1);
         assert!(!updates[0].active);
@@ -1415,7 +1502,7 @@ mod tests {
         claude.status = PaneStatus::Running;
         let mut state = AppState::new("%SIDEBAR".into());
 
-        state.apply_session_snapshot(false, true, test_session(vec![codex, kimi, claude]));
+        state.apply_session_snapshot(false, true, None, test_session(vec![codex, kimi, claude]));
 
         assert!(state.quota_activity.codex_active());
         assert!(
@@ -1428,13 +1515,13 @@ mod tests {
         let mut idle_codex = test_pane("%C");
         idle_codex.agent = AgentType::Codex;
         idle_codex.status = PaneStatus::Idle;
-        state.apply_session_snapshot(false, true, test_session(vec![idle_codex]));
+        state.apply_session_snapshot(false, true, None, test_session(vec![idle_codex]));
 
         assert!(!state.quota_activity.codex_active());
         let mut waiting = test_pane("%C");
         waiting.agent = AgentType::Codex;
         waiting.status = PaneStatus::Waiting;
-        state.apply_session_snapshot(false, true, test_session(vec![waiting]));
+        state.apply_session_snapshot(false, true, None, test_session(vec![waiting]));
         assert!(
             !state.quota_activity.codex_active(),
             "waiting uses the long fallback interval"
