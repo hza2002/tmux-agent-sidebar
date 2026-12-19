@@ -193,6 +193,12 @@ OpenAI sources checked on 2026-10-26:
 - [API changelog](https://developers.openai.com/api/docs/changelog): Sol's
   2026-09-29 release establishes its initial Standard short-context rates.
 
+Revision `2026-12-12.1` adds [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+from its [2026-12-11 release](https://developers.openai.com/api/docs/changelog).
+Standard input, cached input and output cost $8, $0.40 and $40 per million
+tokens. Above 272K input tokens the entire request uses $16, $0.80 and $60.
+Fast doubles these rates. Ultrafast is unsupported and remains unpriced.
+
 OpenAI sources checked on 2026-11-18:
 
 - [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra):

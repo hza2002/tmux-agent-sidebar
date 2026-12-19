@@ -95,10 +95,11 @@ impl Total {
             Some("ultrafast") => Some(2),
             _ => None,
         };
+        let version = pricing::version(pricing::BOOK, &meta.model, ts);
+        let tier = tier.filter(|&i| version.is_none_or(|v| v.tier_multipliers[i] != 0));
         if tier.is_none() {
             self.unknown_tier += 1;
         }
-        let version = pricing::version(pricing::BOOK, &meta.model, ts);
         self.missing_price += u64::from(version.is_none());
         self.unsupported_cache_write += u64::from(meta.cache_write > 0);
         match (version, tier) {
@@ -322,5 +323,33 @@ mod tests {
         assert_eq!(total.amount(), "$1.24");
         assert_eq!(total.missing_price, 0);
         assert_eq!(total.unpriced, 0);
+    }
+    #[test]
+    fn gpt_6_3_astra_prices_supported_tiers_only() {
+        let ts = pricing::GPT_6_3_RELEASE;
+        let mut meta = EventMeta {
+            model: "gpt-6.3-astra".into(),
+            tier: Some("default".into()),
+            account: None,
+            cache_write: 0,
+            uncertain_identity: false,
+        };
+        assert!(pricing::version(pricing::BOOK, &meta.model, ts - 1).is_none());
+        let mut total = Total::default();
+        let mut tokens = Tokens {
+            uncached: 172_000,
+            cached: 100_000,
+            output: 10_000,
+        };
+        total.add(&meta, ts, tokens);
+        assert_eq!(total.amount(), "$1.82");
+        meta.tier = Some("fast".into());
+        tokens.uncached += 1;
+        total.add(&meta, ts, tokens);
+        assert_eq!(total.amount(), "$8.68");
+        meta.tier = Some("ultrafast".into());
+        total.add(&meta, ts, tokens);
+        assert_eq!(total.amount(), "$8.68?");
+        assert_eq!(total.unknown_tier, 1);
     }
 }

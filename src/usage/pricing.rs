@@ -44,18 +44,19 @@ pub struct PriceVersion {
     pub rates: Rates,
     pub peak: Option<(PeakSchedule, Rates)>,
     pub long_context: Option<(u64, Rates)>,
-    /// Standard, Fast, Ultrafast factors belong to this historical version.
+    /// Standard, Fast, Ultrafast factors for this version. Zero means unsupported.
     pub tier_multipliers: [u64; 3],
     /// Earlier events use an explicitly assumed initial price baseline.
     pub assumed_before: Option<i64>,
 }
 
-pub const REVISION: &str = "2026-10-26.2";
+pub const REVISION: &str = "2026-12-12.1";
 // Verification time is provenance, not the price effective date.
 pub const OPENAI_VERIFIED: i64 = 1_792_972_800; // 2026-10-26T00:00Z
 pub const ASTRA_RELEASE: i64 = 1788393600; // 2026-09-03T00:00Z
 pub const SOL_RELEASE: i64 = 1_790_640_000; // 2026-09-29T00:00Z
 pub const GPT_6_2_RELEASE: i64 = 1_794_960_000; // 2026-11-18T00:00Z
+pub const GPT_6_3_RELEASE: i64 = 1_796_947_200; // 2026-12-11T00:00Z
 /// Ultrafast rises from 3x to 6x Standard at 2027-03-01 00:00 Pacific.
 pub const GPT_6_2_ULTRAFAST_6X: i64 = 1_803_888_000; // 2027-03-01T08:00Z
 const fn rates(input: u64, cached: u64, output: u64) -> Rates {
@@ -104,6 +105,16 @@ pub const BOOK: &[PriceVersion] = &[
         peak: None,
         long_context: Some((272_000, rates(4_000_000, 200_000, 15_000_000))),
         tier_multipliers: [1, 2, 6],
+        assumed_before: None,
+    },
+    PriceVersion {
+        model: "gpt-6.3-astra",
+        from: GPT_6_3_RELEASE,
+        until: None,
+        rates: rates(8_000_000, 400_000, 40_000_000),
+        peak: None,
+        long_context: Some((272_000, rates(16_000_000, 800_000, 60_000_000))),
+        tier_multipliers: [1, 2, 0],
         assumed_before: None,
     },
     PriceVersion {
