@@ -55,3 +55,9 @@ successors. After a release with a promoted default and no compatibility
 regressions, remove superseded modes and the redundant decoding path. Keep
 targeted focus fallback, serial resolution for small inventories and parity
 fixtures. Drop any stage that fails to justify its ongoing cost.
+
+[Reproduction, measured costs and outstanding checks](../maintainers/refresh-measurements.md)
+cover all three stages. The next decision would be whether to move read-only
+repository resolution off the input thread. Require evidence of input stalls
+on private tmux first. Any worker must discard superseded results and must
+leave guarded cleanup and review writes with their current owners.
