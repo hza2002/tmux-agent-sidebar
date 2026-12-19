@@ -317,27 +317,109 @@ fn cleanup_context_unchanged(candidate: &StaleCodexBinding, fields: &[String]) -
 /// (plus one optional `ps` call for process-backed agent checks), instead of
 /// N+1 subprocess invocations.
 pub fn query_sessions() -> Vec<SessionInfo> {
-    query_inventory(false)
+    query_inventory(InventoryQuery::Legacy)
         .map(|inventory| inventory.sessions)
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum InventoryQuery<'a> {
+    Legacy,
+    Snapshot,
+    Focus(&'a str),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct SidebarFocus {
+    pub(crate) sidebar_focused: bool,
+    pub(crate) window_active: bool,
+    pub(crate) active_pane: Option<(String, String)>,
+}
+
+impl SidebarFocus {
+    pub(crate) fn probe(sidebar: &str) -> Self {
+        let (sidebar_focused, window_active, _, _) = super::get_sidebar_pane_info(sidebar);
+        Self {
+            sidebar_focused,
+            window_active,
+            active_pane: None,
+        }
+    }
+
+    // Use raw rows before agent filtering and PID deduplication. Linked
+    // windows can have multiple session-relative window_active values.
+    fn from_rows(rows: &[Vec<String>], sidebar: &str) -> Option<Self> {
+        use session_line_field::{PANE_LINE_OFFSET as OFFSET, WINDOW_ACTIVE, WINDOW_ID};
+        const ID: usize = OFFSET + pane_line_field::PANE_ID;
+        const ACTIVE: usize = OFFSET + pane_line_field::PANE_ACTIVE;
+        if sidebar.is_empty()
+            || rows
+                .iter()
+                .any(|row| row.len() < session_line_field::MIN_FIELDS)
+        {
+            return None;
+        }
+        let mut matches = rows.iter().filter(|row| row[ID] == sidebar);
+        let target = matches.next()?;
+        if matches.next().is_some() || target[WINDOW_ID].is_empty() {
+            return None;
+        }
+        let window_active = match target[WINDOW_ACTIVE].as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        };
+        let mut active = None;
+        for row in rows
+            .iter()
+            .filter(|row| row[WINDOW_ID] == target[WINDOW_ID])
+        {
+            if row[WINDOW_ACTIVE] != target[WINDOW_ACTIVE] {
+                return None;
+            }
+            match row[ACTIVE].as_str() {
+                "0" => (),
+                "1" if active.is_none() => active = Some(row),
+                _ => return None,
+            }
+        }
+        let active = active?;
+        let sidebar_focused = active[ID] == sidebar;
+        let active_pane = if window_active && !sidebar_focused {
+            let path = &active[OFFSET + pane_line_field::PANE_CURRENT_PATH];
+            if active[ID].is_empty() || path.is_empty() {
+                return None;
+            }
+            Some((active[ID].clone(), path.clone()))
+        } else {
+            None
+        };
+        Some(Self {
+            sidebar_focused,
+            window_active,
+            active_pane,
+        })
+    }
+}
+
 pub(crate) struct PaneInventory {
+    pub(crate) focus: Option<SidebarFocus>,
     pub(crate) sessions: Vec<SessionInfo>,
     pub(crate) processes: Option<ProcessSnapshot>,
     pub(crate) titles: CodexTitleObservation,
 }
 
-pub(crate) fn query_inventory(decode_once: bool) -> Option<PaneInventory> {
+pub(crate) fn query_inventory(query: InventoryQuery<'_>) -> Option<PaneInventory> {
     let output = run_tmux(&["list-panes", "-a", "-F", &pane_format()])?;
     let processes = ProcessSnapshot::scan();
-    let (sessions, titles) = project_inventory(
+    let (sessions, titles, focus) = project_inventory(
         &output,
         processes.as_ref(),
-        decode_once,
+        query,
         cleanup_stale_codex_binding,
     );
     Some(PaneInventory {
+        focus,
         sessions,
         processes,
         titles,
@@ -351,22 +433,31 @@ fn decode_rows(output: &str) -> impl Iterator<Item = Vec<String>> {
 fn project_inventory(
     output: &str,
     processes: Option<&ProcessSnapshot>,
-    decode_once: bool,
+    query: InventoryQuery<'_>,
     cleanup: impl FnMut(&StaleCodexBinding),
-) -> (Vec<SessionInfo>, CodexTitleObservation) {
-    if !decode_once {
+) -> (
+    Vec<SessionInfo>,
+    CodexTitleObservation,
+    Option<SidebarFocus>,
+) {
+    if matches!(query, InventoryQuery::Legacy) {
         let titles = codex_title_unavailable(decode_rows(output), processes);
         let (kept, stale) = reject_stale_codex_bindings(output, processes);
         stale.iter().for_each(cleanup);
         return (
             finalize_sessions(build_session_hierarchy(decode_rows(&kept), processes)),
             titles,
+            None,
         );
     }
 
     // Observe even unregistered clients. Reject routed bindings before PID
     // deduplication, and finish their guarded cleanup before pane parsing.
     let mut rows: Vec<_> = decode_rows(output).collect();
+    let focus = match query {
+        InventoryQuery::Focus(sidebar) => SidebarFocus::from_rows(&rows, sidebar),
+        _ => None,
+    };
     let titles = codex_title_unavailable(rows.iter(), processes);
     let mut stale = Vec::new();
     rows.retain(|row| keep_binding(row, processes, &mut stale));
@@ -374,6 +465,7 @@ fn project_inventory(
     (
         finalize_sessions(build_session_hierarchy(rows.into_iter(), processes)),
         titles,
+        focus,
     )
 }
 
@@ -1646,6 +1738,38 @@ mod tests {
     }
 
     #[test]
+    fn focus_uses_the_raw_pane_path_before_rejection_or_deduplication() {
+        let mut sidebar = split_tmux_fields(&make_full_pane_line("main", 1), '|');
+        sidebar[6] = "0".into();
+        sidebar[13] = "sidebar".into();
+        let mut stale = split_tmux_fields(&routed_line("stale", "title-v1"), '|');
+        stale[0] = "main".into();
+        stale[4] = "1".into();
+        stale[6] = "1".into();
+        stale[11] = r"/shell\ \|\ space".into();
+        stale[21] = "/hook".into();
+        let input = format!("{}\n{}", stale.join("|"), sidebar.join("|"));
+        let (sessions, _, focus) =
+            project_inventory(&input, None, InventoryQuery::Focus("%0"), |_| {
+                panic!("missing ps")
+            });
+        assert!(sessions.is_empty());
+        assert_eq!(
+            focus.unwrap().active_pane,
+            Some(("%R".into(), "/shell | space".into()))
+        );
+
+        let mut rows: Vec<_> = decode_rows(&input).collect();
+        for (index, value) in [(6, "0"), (6, "?"), (4, "0"), (11, ""), (14, "")] {
+            let old = std::mem::replace(&mut rows[0][index], value.into());
+            assert_eq!(SidebarFocus::from_rows(&rows, "%0"), None);
+            rows[0][index] = old;
+        }
+        rows[1][6] = "1".into();
+        assert_eq!(SidebarFocus::from_rows(&rows, "%0"), None);
+    }
+
+    #[test]
     fn inventory_matches_legacy_before_and_after_binding_rejection() {
         let valid = routed_line(ROUTED_ID, "title-v1");
         let escaped = make_full_pane_line("other", 0).replace("/tmp", r"/repo\ with\ \|\\pipe");
@@ -1660,16 +1784,15 @@ mod tests {
         ]
         .join("\n");
         for processes in [Some(&routed_processes()), None] {
-            let run = |decode_once| {
+            let run = |query| {
                 let mut stale = Vec::new();
-                let projection = project_inventory(&input, processes, decode_once, |row| {
-                    stale.push(row.clone())
-                });
+                let projection =
+                    project_inventory(&input, processes, query, |row| stale.push(row.clone()));
                 (projection, stale)
             };
-            let result = run(true);
-            assert_eq!(result, run(false));
-            let ((sessions, titles), stale) = result;
+            let result = run(InventoryQuery::Snapshot);
+            assert_eq!(result, run(InventoryQuery::Legacy));
+            let ((sessions, titles, _), stale) = result;
             assert_eq!(titles.unavailable, processes.is_some());
             assert_eq!(stale.len(), usize::from(processes.is_some()));
             assert_eq!(sessions.len(), if processes.is_some() { 2 } else { 1 });
@@ -1697,7 +1820,18 @@ mod tests {
             output.push('\n');
         }
         let processes = ProcessSnapshot::from_ps_output(&ps);
-        let run = |once| project_inventory(&output, Some(&processes), once, |_| panic!("stale"));
+        let run = |once| {
+            project_inventory(
+                &output,
+                Some(&processes),
+                if once {
+                    InventoryQuery::Snapshot
+                } else {
+                    InventoryQuery::Legacy
+                },
+                |_| panic!("stale"),
+            )
+        };
         assert_eq!(run(false), run(true));
         assert_eq!(run(true).0[0].windows[0].panes.len(), 256);
         let mut times = [Vec::new(), Vec::new()];

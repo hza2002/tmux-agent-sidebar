@@ -43,9 +43,9 @@ pub use options::{
     park_reviewed_response, set_pane_option, unset_pane_option,
 };
 pub use panes::{find_active_pane, focused_pane_path, get_pane_path, get_sidebar_pane_info};
-pub(crate) use query::query_inventory;
 pub use query::query_sessions;
 pub(crate) use query::split_tmux_fields;
+pub(crate) use query::{InventoryQuery, SidebarFocus, query_inventory};
 pub use types::{
     AgentType, CLAUDE_AGENT, CODEX_AGENT, KIMI_AGENT, OPENCODE_AGENT, PaneInfo, PaneStatus,
     PermissionMode, SessionInfo, WAIT_REASON_RESPONSE_READY, WAIT_REASON_RESPONSE_REVIEWING,

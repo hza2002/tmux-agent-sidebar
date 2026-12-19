@@ -977,7 +977,7 @@ mod tests {
             }],
         }];
 
-        state.apply_session_snapshot(true, true, sessions);
+        state.apply_session_snapshot(true, true, None, sessions);
 
         assert!(state.focus_state.sidebar_focused);
         assert_eq!(state.repo_groups.len(), 1);
