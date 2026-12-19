@@ -682,3 +682,59 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod property_codex_continuation {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_later_timestamp_can_succeed_a_completed_turn() {
+        let adapter = crate::event::resolve_adapter("codex").unwrap();
+        let uuid = |time: u64, tail| {
+            format!(
+                "{:08x}-{:04x}-7000-8000-{tail:012x}",
+                time >> 16,
+                time & 0xffff
+            )
+        };
+        for previous in [0xffff, 0x10000, 0x1900000ffff] {
+            for incoming in [previous - 1, previous, previous + 1] {
+                for completed in [false, true] {
+                    let _guard = tmux::test_mock::install();
+                    let old = uuid(previous, 1);
+                    let new = uuid(incoming, 2);
+                    let stamp = if completed { old.as_str() } else { "" };
+                    let pane =
+                        parse_observation(&format!("%2|1|title|session|{old}|{stamp}")).unwrap();
+                    for (key, value) in [
+                        (tmux::PANE_TURN_ID, old.as_str()),
+                        (tmux::PANE_COMPLETED_TURN_ID, stamp),
+                        (tmux::PANE_SESSION_ID, "session"),
+                        (tmux::PANE_CODEX_ROUTING, "title-v1"),
+                        (tmux::PANE_CODEX_CLIENT_PID, "2"),
+                    ] {
+                        tmux::test_mock::set(&pane.pane, key, value);
+                    }
+                    let payload =
+                        json!({"session_id": "session", "turn_id": new, "tool_name":"Bash"});
+                    apply(
+                        &adapter.parse("permission-request", &payload).unwrap(),
+                        &pane,
+                        Some(2),
+                    );
+                    let expected = if completed && incoming > previous {
+                        &new
+                    } else {
+                        &old
+                    };
+                    assert_eq!(
+                        tmux::get_pane_option_value(&pane.pane, tmux::PANE_TURN_ID),
+                        *expected,
+                        "from={old} to={new} completed={completed}"
+                    );
+                }
+            }
+        }
+    }
+}

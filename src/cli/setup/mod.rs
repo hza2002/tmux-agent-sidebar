@@ -773,3 +773,33 @@ pub(crate) fn cmd_setup(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod property_hook_path {
+    use super::*;
+
+    #[test]
+    fn the_shell_receives_each_script_path_as_one_literal_argument() {
+        for agent in ["claude", "codex"] {
+            for separator in ["-", " ", "'s ", "$HOME", "\t", "\\"] {
+                let path = format!("/tmp/test{separator}dir/hook.sh");
+                let config = build_agent_snippet(agent, &path).unwrap();
+                let command = config["hooks"]["Stop"][0]["hooks"][0]["command"]
+                    .as_str()
+                    .unwrap();
+                // Ask the shell to split a fixed synthetic command into positional
+                // parameters. Never invoke the generated hook.
+                let output = std::process::Command::new("/bin/sh")
+                    .env_clear()
+                    .args(["-c", &format!("set -- {command}; printf '%s\\n' \"$@\"")])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8(output.stdout).unwrap(),
+                    format!("bash\n{path}\n{agent}\nstop\n"),
+                    "command={command:?}"
+                );
+            }
+        }
+    }
+}

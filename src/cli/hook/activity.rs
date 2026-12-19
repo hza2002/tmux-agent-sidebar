@@ -642,4 +642,28 @@ mod tests {
             "child EnterPlanMode must not overwrite parent's permission_mode"
         );
     }
+
+    #[test]
+    fn property_log_round_trips_labels_except_line_breaks() {
+        let id = format!("%pipeline-{}", std::process::id());
+        let path = crate::activity::log_file_path(&id);
+        std::fs::File::create_new(&path).unwrap();
+        let _cleanup = scopeguard::guard(path, |path| {
+            let _ = std::fs::remove_file(path);
+        });
+        let parts = ["", "\r", "\n", " a ", "列", "|", "||"];
+        let mut expected = Vec::new();
+        for left in parts {
+            for right in parts {
+                let label = format!("{left}{right}");
+                write_activity_entry(&id, "Bash", &label);
+                expected.push(label.replace(['\r', '\n'], " "));
+            }
+        }
+        let entries = crate::activity::read_activity_log(&id, 0);
+        assert_eq!(entries.len(), expected.len());
+        for (entry, label) in entries.iter().zip(expected.iter().rev()) {
+            assert_eq!(&entry.label, label);
+        }
+    }
 }

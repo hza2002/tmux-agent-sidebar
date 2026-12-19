@@ -156,3 +156,73 @@ esac
         "the focused pane in frontmost Ghostty should not notify"
     );
 }
+
+#[cfg(test)]
+mod property_ghostty_visibility {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn suppression_requires_both_foreground_ghostty_and_the_focused_pane() {
+        let root = tempfile::tempdir().unwrap();
+        for (program, script) in [
+            (
+                "tmux",
+                r#"#!/bin/sh
+case "$1" in
+  list-clients) printf 'attached,focused|%s\n' "$FOCUSED" ;;
+esac
+"#,
+            ),
+            (
+                "osascript",
+                r#"#!/bin/sh
+case "$2" in
+  'return 0') exit 0 ;;
+  *frontmost*) printf '%s\n' "$APP" ;;
+  *) printf 'sent\n' >> "$TMPDIR/sent" ;;
+esac
+"#,
+            ),
+        ] {
+            let file = root.path().join(program);
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let log = root.path().join("sent");
+        for app in ["Finder", "Ghostty", "gHoStTy", ""] {
+            for focused in ["%7", "%8"] {
+                fs::write(&log, "").unwrap();
+                let mut child = Command::new(env!("CARGO_BIN_EXE_tmux-agent-sidebar"))
+                    .args(["hook", "claude", "notification"])
+                    .env_clear()
+                    .env("PATH", root.path())
+                    .env("TMUX_AGENT_ACTIVITY_DIR", root.path())
+                    .env("HOME", root.path())
+                    .env("TMPDIR", root.path())
+                    .env("TMUX", root.path().join("unused-socket"))
+                    .env("TMUX_PANE", "%7")
+                    .env("FOCUSED", focused)
+                    .env("APP", app)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(br#"{"notification_type":"permission_prompt"}"#)
+                    .unwrap();
+                assert!(child.wait().unwrap().success());
+                let visible = focused == "%7" && app.eq_ignore_ascii_case("Ghostty");
+                assert_eq!(
+                    fs::read_to_string(&log).unwrap(),
+                    if visible { "" } else { "sent\n" },
+                    "frontmost={app:?} focused={focused}"
+                );
+            }
+        }
+    }
+}

@@ -207,4 +207,29 @@ mod tests {
             "known limitation: if session-start races ahead of subagent-start, cwd is updated"
         );
     }
+
+    #[test]
+    fn property_stopping_one_child_is_equivalent_to_never_starting_it() {
+        // A different type between siblings makes a wrong removal observable
+        // even in versions that stored only types.
+        for length in 3..=8 {
+            for stopped in 0..length {
+                let kind = |i| if i % 2 == 0 { "Explore" } else { "Plan" };
+                let build = |skip| {
+                    (0..length)
+                        .filter(|&i| Some(i) != skip)
+                        .fold(String::new(), |list, i| {
+                            append_subagent(&list, kind(i), &i.to_string())
+                        })
+                };
+                let all = build(None);
+                let remaining = remove_subagent(&all, &stopped.to_string());
+                assert_eq!(
+                    remaining,
+                    Some(build(Some(stopped))),
+                    "{all} stop={stopped}"
+                );
+            }
+        }
+    }
 }

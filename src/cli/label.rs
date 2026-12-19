@@ -1407,4 +1407,20 @@ mod tests {
         let input = json!({"file_path": "/a/b.rs", "description": "why"});
         assert_eq!(extract_tool_label("Read", &input, &json!(null)), "b.rs");
     }
+
+    #[test]
+    fn property_unknown_tool_labels_prefer_descriptive_input_over_unrelated_fields() {
+        for tool in ["mcp__test__search", "new_tool"] {
+            for key in ["description", "summary", "query", "command"] {
+                for text in ["build", "讀取", "a | b"] {
+                    let input = serde_json::json!({"extra": "noise", (key): text});
+                    assert_eq!(
+                        extract_tool_label(tool, &input, &Value::Null),
+                        text,
+                        "{tool} {key}"
+                    );
+                }
+            }
+        }
+    }
 }

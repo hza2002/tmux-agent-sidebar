@@ -594,3 +594,36 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod property_codex_session {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lifecycle_identity_depends_only_on_the_top_level_session_id() {
+        for name in ["session-start", "user-prompt-submit", "stop"] {
+            for suffix in ["", "a", "🚀", "abc-def", "a\"b", "a\\b"] {
+                for id in [
+                    json!(format!("session-{suffix}")),
+                    json!(""),
+                    json!(42),
+                    Value::Null,
+                ] {
+                    let payload = json!({
+                        "session_id": id, "turn_id": format!("turn-{suffix}"),
+                        "metadata": {"session_id": "unrelated"}
+                    });
+                    let actual = match CodexAdapter.parse(name, &payload).unwrap() {
+                        AgentEvent::SessionStart { session_id, .. }
+                        | AgentEvent::UserPromptSubmit { session_id, .. }
+                        | AgentEvent::Stop { session_id, .. } => session_id,
+                        other => panic!("unexpected lifecycle event {other:?}"),
+                    };
+                    let expected = id.as_str().filter(|value| !value.is_empty());
+                    assert_eq!(actual.as_deref(), expected, "{name} {payload}");
+                }
+            }
+        }
+    }
+}

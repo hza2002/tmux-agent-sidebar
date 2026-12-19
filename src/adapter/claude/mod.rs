@@ -321,3 +321,65 @@ impl EventAdapter for ClaudeAdapter {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod property_claude_prompts {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prompts_requiring_input_are_actionable_in_every_permission_mode() {
+        for reason in ["permission_prompt", "idle_prompt"] {
+            for mode in ["default", "acceptEdits", "plan", "bypassPermissions"] {
+                for child in [None, Some("worker")] {
+                    let payload = json!({
+                        "notification_type": reason, "permission_mode": mode, "agent_id": child
+                    });
+                    let event = ClaudeAdapter.parse("notification", &payload).unwrap();
+                    let AgentEvent::Notification {
+                        meta_only,
+                        wait_reason,
+                        ..
+                    } = event
+                    else {
+                        panic!("unexpected event for {payload}");
+                    };
+                    assert_eq!(
+                        (meta_only, wait_reason.as_str()),
+                        (false, reason),
+                        "{payload}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_claude_worktree {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn worktree_management_stays_with_claude_for_any_payload() {
+        // Registering an observer here would replace Claude's built-in worktree operations.
+        for action in ["Create", "Remove"] {
+            let trigger = format!("Worktree{action}");
+            let name = format!("worktree-{}", action.to_ascii_lowercase());
+            for path in ["", "dir", "/repo/.worktrees/my task", "/repo/工作"] {
+                let payload = json!({"worktree_path": path, "hook_event_name": trigger});
+                assert_eq!(
+                    ClaudeAdapter.parse(&name, &payload),
+                    None,
+                    "{name} {payload}"
+                );
+            }
+            assert!(
+                ClaudeAdapter::HOOK_REGISTRATIONS
+                    .iter()
+                    .all(|reg| reg.trigger != trigger),
+                "unexpected {trigger} override"
+            );
+        }
+    }
+}

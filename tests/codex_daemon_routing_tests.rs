@@ -719,3 +719,66 @@ fn contended_pane_lock_preserves_state_and_still_emits_stop_response() {
     // SAFETY: unlock the same descriptor held by this fixture.
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
 }
+
+#[cfg(test)]
+mod property_codex_destination {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn scoped_writes_follow_the_displayed_thread_regardless_of_inherited_pane() {
+        let root = tempfile::tempdir().unwrap();
+        for (program, script) in [
+            ("ps", "#!/bin/sh\nprintf '100 1 codex codex\\n'\n"),
+            (
+                "tmux",
+                r#"#!/bin/sh
+if [ "$1" = '-S' ]; then shift 2; fi
+case "$1" in
+  list-panes|display-message) printf '%s|100|%s|||\n' "$PANE" "$TITLE" ;;
+  set) printf '%s\n' "$3" >> "$TMPDIR/writes" ;;
+esac
+"#,
+            ),
+        ] {
+            let file = root.path().join(program);
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let session = "01a12ada-edfc-75a3-a451-d6312dd93d6d";
+        let log = root.path().join("writes");
+        for title in [session, "01a12adb-edfc-75a3-a451-d6312dd93d6d"] {
+            for inherited in ["%8", "%7", ""] {
+                fs::write(&log, "").unwrap();
+                let mut child = Command::new(env!("CARGO_BIN_EXE_tmux-agent-sidebar"))
+                    .args(["hook", "codex", "session-start"])
+                    .env_clear()
+                    .env("PATH", root.path())
+                    .env("TMUX_AGENT_ACTIVITY_DIR", root.path())
+                    .env("HOME", root.path())
+                    .env("TMPDIR", root.path())
+                    .env("TMUX", root.path().join("unused-socket"))
+                    .env(
+                        "SIDEBAR_CODEX_CONTROL_SOCKET",
+                        root.path().join("unused-control"),
+                    )
+                    .env("TMUX_PANE", inherited)
+                    .env("PANE", "%7")
+                    .env("TITLE", title)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let payload = serde_json::json!({"session_id":session, "source":"startup"});
+                write!(child.stdin.take().unwrap(), "{payload}").unwrap();
+                assert!(child.wait().unwrap().success());
+                let writes = fs::read_to_string(&log).unwrap();
+                let actual: std::collections::BTreeSet<_> = writes.lines().collect();
+                let expected: std::collections::BTreeSet<_> =
+                    (title == session).then_some("%7").into_iter().collect();
+                assert_eq!(actual, expected, "title={title} inherited={inherited:?}");
+            }
+        }
+    }
+}
