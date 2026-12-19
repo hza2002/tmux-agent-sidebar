@@ -353,3 +353,52 @@ mod tests {
         assert_eq!(total.unknown_tier, 1);
     }
 }
+
+#[cfg(test)]
+mod property_gpt_6_2_prices {
+    use super::*;
+
+    #[test]
+    fn total_tracks_event_time_tier_and_combined_context() {
+        // Sol rates in tenths of a dollar per million. Astra costs four times Sol.
+        let release = 1_794_960_000;
+        let switch = 1_803_888_000;
+        for ts in [release, release + 1, switch - 1, switch, switch + 1] {
+            let ultra = if ts < switch { 3 } else { 6 };
+            for (model, scale) in [("gpt-6.2-sol", 1), ("gpt-6.2-astra", 4)] {
+                for (tier, factor) in [("standard", 1), ("fast", 2), ("ultrafast", ultra)] {
+                    let meta = EventMeta {
+                        model: model.into(),
+                        tier: Some(tier.into()),
+                        account: None,
+                        cache_write: 0,
+                        uncertain_identity: false,
+                    };
+                    for input in 271_998..=272_002 {
+                        for cached in [0, input / 2, input] {
+                            let uncached = input - cached;
+                            let tokens = Tokens {
+                                uncached,
+                                cached,
+                                output: 13,
+                            };
+                            let mut total = Total::default();
+                            total.add(&meta, ts, tokens);
+                            let base = if input <= 272_000 {
+                                20 * uncached + cached + 100 * tokens.output
+                            } else {
+                                40 * uncached + 2 * cached + 150 * tokens.output
+                            };
+                            let cost = u128::from(base * scale * factor * 100_000);
+                            assert_eq!(
+                                (total.cost, total.unpriced),
+                                (cost, 0),
+                                "{model} {tier} ts={ts} {tokens:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

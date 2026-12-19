@@ -242,3 +242,27 @@ mod tests {
         assert_eq!(windows[1].remaining_percent, 83);
     }
 }
+
+#[cfg(test)]
+mod property_quota_labels {
+    use super::*;
+
+    #[test]
+    fn duration_alone_determines_the_label_for_either_slot() {
+        for used in 0..=100 {
+            for (minutes, label) in [(300, "5h"), (10_080, "wk")] {
+                for slot in ["primary", "secondary"] {
+                    let payload = serde_json::json!({"rateLimits":{(slot):{
+                        "usedPercent":used, "windowDurationMins":minutes
+                    }}});
+                    let windows = parse_rate_limits(&payload).unwrap();
+                    assert_eq!(
+                        (windows[0].label.as_str(), windows[0].remaining_percent),
+                        (label, 100 - used),
+                        "{payload}"
+                    );
+                }
+            }
+        }
+    }
+}

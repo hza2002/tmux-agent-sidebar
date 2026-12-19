@@ -2111,3 +2111,37 @@ mod benchmarks {
         );
     }
 }
+
+#[cfg(test)]
+mod property_oversized_evidence {
+    use super::*;
+
+    #[test]
+    fn only_lost_metering_evidence_opens_a_coverage_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = store::Store::open_writer(&temp.path().join("usage.sqlite3")).unwrap();
+        let mut issues = 0;
+        for key in ["image", "usage"] {
+            // Move the key from inside the retained prefix through the read
+            // boundary and into the discarded tail. Include an exact-fit control.
+            let prefix = r#"{"data":""#;
+            let suffix = format!("\",\"{key}\":{{}}}}\n");
+            for len in [MAX_LINE, MAX_LINE + 1, MAX_LINE + 8, MAX_LINE + 20] {
+                let file = SourceFile {
+                    source: Source::Codex,
+                    path: temp.path().join(format!("{key}-{len}.jsonl")),
+                    modified: 0,
+                };
+                let data = "A".repeat(len - prefix.len() - suffix.len());
+                fs::write(&file.path, format!("{prefix}{data}{suffix}")).unwrap();
+                assert!(scan_batch(&db, &file).unwrap());
+                if len > MAX_LINE && key == "usage" {
+                    issues += 1;
+                }
+                assert_eq!(db.issue_count().unwrap(), issues, "key={key} len={len}");
+                let cursor = db.checkpoint(&file.path).unwrap().unwrap();
+                assert_eq!(cursor.offset, len as u64);
+            }
+        }
+    }
+}

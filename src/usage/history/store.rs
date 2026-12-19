@@ -2511,3 +2511,51 @@ impl Store {
         Ok(path)
     }
 }
+
+#[cfg(test)]
+mod property_pending_responses {
+    use super::super::{Source, SourceFile, read_health, scan_batch};
+    use super::*;
+
+    #[test]
+    fn only_paired_responses_count_and_waiting_never_changes_health() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::open_writer(&temp.path().join("usage.sqlite3")).unwrap();
+        let file = SourceFile {
+            source: Source::Codex,
+            path: temp.path().join("session.jsonl"),
+            modified: 0,
+        };
+        let mut log = File::create(&file.path).unwrap();
+        writeln!(log, r#"{{"type":"session_meta","payload":{{"id":"s"}}}}"#).unwrap();
+        let ts = "2026-10-26T01:00:00Z";
+        for id in 0..8 {
+            let event = json!({
+                "type":"token_usage_record", "timestamp":ts,
+                "payload":{"response_id":format!("r{id}"), "model":"gpt-6.1-sol",
+                           "usage":{"input_tokens":100, "output_tokens":10, "total_tokens":110}}
+            });
+            writeln!(log, "{event}").unwrap();
+        }
+        while !scan_batch(&db, &file).unwrap() {}
+        db.set_meta("inventory_complete", "1").unwrap();
+        // Age the evidence without sleeping, then pair it in reverse order.
+        db.connection
+            .execute("UPDATE observations SET observed_at=0", [])
+            .unwrap();
+        for pending in (0..=8).rev() {
+            let health = read_health(&db, "[]", true, &Ok(temp.path().join("log"))).unwrap();
+            assert_eq!(db.pending_response_count().unwrap(), pending);
+            assert_eq!(db.records(0, i64::MAX).unwrap().len() as u64, 8 - pending);
+            assert_eq!(health.notice, None, "pending={pending}");
+            if pending > 0 {
+                let marker = json!({
+                    "type":"compacted", "timestamp":ts,
+                    "payload":{"compaction_response_id":format!("r{}", pending - 1)}
+                });
+                writeln!(log, "{marker}").unwrap();
+                while !scan_batch(&db, &file).unwrap() {}
+            }
+        }
+    }
+}

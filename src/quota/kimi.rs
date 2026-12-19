@@ -888,3 +888,52 @@ mod tests {
         assert_eq!(error.kind, FetchKind::Throttled);
     }
 }
+
+#[cfg(test)]
+mod property_kimi_authorization {
+    use super::*;
+
+    #[test]
+    fn usage_requests_send_the_token_in_one_authorization_header() {
+        for len in [1, 8, 64, 256] {
+            for suffix in ["", "-._~", "+/=="] {
+                let token = format!("{}{suffix}", "a".repeat(len));
+                let credentials =
+                    parse_credentials(&json!({"access_token": token}).to_string()).unwrap();
+                let headers = std::cell::RefCell::new(Vec::new());
+                let capture: CurlRunner<'_> = &|_, args, _| {
+                    for pair in args.windows(2) {
+                        if pair[0] == "-H" && pair[1].contains("Bearer") {
+                            headers.borrow_mut().push(pair[1].to_owned());
+                        }
+                    }
+                    Err("synthetic transport".into())
+                };
+                let _ = request_usages(capture, &credentials);
+                assert_eq!(
+                    headers.into_inner(),
+                    [format!("Authorization: Bearer {token}")]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod property_reset_precision {
+    use super::*;
+
+    #[test]
+    fn fractional_timestamps_preserve_every_whole_second() {
+        for second in 0..60 {
+            for suffix in ["Z", ".123Z", ".999+00:00"] {
+                let stamp = format!("2024-01-01T00:00:{second:02}{suffix}");
+                assert_eq!(
+                    parse_iso8601_secs(&stamp),
+                    Some(1_704_067_200 + second),
+                    "{stamp}"
+                );
+            }
+        }
+    }
+}
