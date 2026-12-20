@@ -52,6 +52,8 @@ mkdir -p "$test_tmux_dir/activity" "$test_tmux_dir/tmp" "$test_tmux_dir/data" "$
   export CODEX_HOME="$test_tmux_dir/codex"
   export DSH_HOME="$test_tmux_dir/dsh"
 
+  python3 -B tests/weekly_usage_test.py
+
   echo "==> cargo test (isolated tmux: $test_tmux_dir)"
   cargo test
 

@@ -418,3 +418,86 @@ Quota errors retain their existing short marker position. When known, the
 marker distinguishes DNS, connection, TLS, certificate, timeout, local-process,
 and HTTP 5xx failures. Narrow layouts omit the age before clipping the reason.
 The isolated Usage fixture also captures quota errors, history errors (including narrow and popup views), and history import state.
+
+## Weekly Codex estimates
+
+Run from the checkout with Python 3.10+ after building the release binary.
+The script reads the local sidebar ledger and original rollout offsets.
+It never queries a remote machine or changes the ledger. Preserve a snapshot
+before removing rollouts. The sidebar must have collected usage on each device.
+
+```sh
+./scripts/weekly_usage.py                         # last 35 days, all accounts
+./scripts/weekly_usage.py --days 90 --csv > weekly.csv
+./scripts/weekly_usage.py --account 1234abcd      # use the displayed tag
+./scripts/weekly_usage.py --save laptop.jsonl     # on the laptop
+./scripts/weekly_usage.py --merge laptop.jsonl    # after copying the file here
+./scripts/weekly_usage.py --offline --merge laptop.jsonl --merge desktop.jsonl
+python3 -B tests/weekly_usage_test.py
+```
+
+Each row groups one projected account and weekly reset timestamps within five
+minutes of the earliest in the group to tolerate clock jitter. The displayed
+reset is the median in local time. Nearby resets may be merged. Early resets
+can produce overlapping windows. Treat each row as a set of observations,
+without assuming the account reached 100% or the advertised reset occurred.
+The first window can be truncated by `--days`, which applies only to local reads.
+
+- `used%` shows the observed range. `seen_USD` sums priced, assigned events
+  with weekly snapshots, including partial blocks. `unpriced` counts events
+  without a usable historical price. Missing accounts and missing snapshots
+  are excluded and counted on stderr. Those categories can overlap.
+- `jump_pp` sums jumps over one percentage point. After a jump or an unpriced
+  request, sampling restarts at the next observed advance. Stale readings below
+  the running maximum do not count as new progress. A jump can reflect missing
+  data, concurrent work or a single expensive request. Other devices can also
+  consume quota gradually without causing a visible jump.
+- `blocks` counts complete nonoverlapping five-point samples between observed
+  advances. Each sample divides recorded USD by the percentage change and
+  multiplies by 100. `est100_USD` is their median. `astra63_USD` uses only
+  blocks entirely on standard GPT-6.3 Astra. Each estimate requires at least
+  three eligible blocks and no known plan conflict. Missing activity can bias
+  both estimates low. These figures describe API-equivalent value for this
+  workload, not subscription payments or a guaranteed allowance.
+
+The internal `usage-history weekly-data <unix-start>` stream contains private
+IDs and paths. Use the script's `--save` for transfers. It creates a new
+owner-only file containing hashed account and event keys, timestamps, model,
+tier, cost and quota observations. Keep these files private. `--account` also
+filters saved events. Merging deduplicates identical event keys and drops
+conflicts. Distinct keys for the same work cannot be reconciled automatically.
+
+### Reading the estimates
+
+- `left_USD` uses the unrounded whole-window estimate and highest observed
+  percentage for the latest observed window per account, only before reset.
+  Offline data can be stale. A newer window supersedes an earlier one even if
+  the new sample is too small for an estimate.
+- `confidence` grades the consistency of `est100_USD`. It is a heuristic.
+  High requires ten blocks, no jumps and median absolute deviation (MAD)
+  within 10% of the median. Medium requires five blocks. Unpriced events,
+  a zero median, jumps totaling at least five points or MAD above 20% force
+  low. Smaller eligible samples are low. Even high cannot rule out steady
+  activity on another device.
+- `change%` compares medium or high estimates against the previous qualifying
+  window in the report with the same account, known plan and single known
+  model and tier. An absolute change of 20% or more adds `!`. Changes in
+  caching, task mix or device coverage can cause the same signal as a change
+  in provider limits.
+
+### Automatic local archiving
+
+Run `./scripts/weekly_usage.py --archive` once, then schedule the same command
+with `--days 8` daily using a user scheduler such as launchd. Use absolute
+paths for Python and the script. Set the same XDG data home as the sidebar.
+The eight-day overlap catches late arrivals and missed runs. For longer gaps,
+increase the lookback while the original rollouts still exist.
+
+The archive under `$XDG_DATA_HOME/tmux-agent-sidebar/weekly-reports/quota.sqlite3`
+(default data home `~/.local/share`) keeps hashed event keys, timestamps and
+weekly readings. Repeated runs insert only missing keys. Local reports read
+it automatically and still require the ledger for accounts and prices. Keep
+a separate `--save` snapshot for standalone offline analysis or transfer.
+No archive is copied to another machine automatically. The archive persists
+independently of ledger purges. To remove it, stop the scheduled task first,
+then remove the archive file while no reports are running.

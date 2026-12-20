@@ -159,6 +159,17 @@ mod tests {
             accounts.push((r.ts, r.codex.unwrap().account))
         })
         .unwrap();
+        let data = db.weekly_data(start + 1).unwrap();
+        let rows: Vec<Value> = data
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["account"], "pro");
+        assert_eq!(rows[0]["path"], "/synthetic/runtime.jsonl");
+        assert_eq!(rows[0]["offset"], 2);
+        assert_eq!(rows[0]["usd"], 0.0003);
+        assert!(rows[2]["account"].is_null());
         accounts.sort();
         assert_eq!(
             accounts
@@ -2369,6 +2380,40 @@ impl Store {
         end: i64,
         mut visit: impl FnMut(Record),
     ) -> Result<ProjectionStats> {
+        self.visit_rows(start, end, |record, _| {
+            visit(record);
+            Ok(())
+        })
+    }
+
+    pub(super) fn weekly_data(&self, start: i64) -> Result<String> {
+        let mut output = Vec::new();
+        self.visit_rows(start, i64::MAX, |record, row| {
+            let Some(meta) = record.codex else {
+                return Ok(());
+            };
+            let mut total = metering::Total::default();
+            total.add(&meta, record.ts, record.tokens);
+            let item = json!({
+                "key": row.get::<_,String>(4).map_err(sql)?,
+                "path": row.get::<_,String>(6).map_err(sql)?,
+                "offset": row.get::<_,i64>(7).map_err(sql)?,
+                "ts":record.ts, "account":meta.account, "model":meta.model, "tier":meta.tier,
+                "usd": (total.unpriced == 0).then_some(total.cost as f64 / 1e12),
+            });
+            serde_json::to_writer(&mut output, &item).map_err(|e| e.to_string())?;
+            output.push(b'\n');
+            Ok(())
+        })?;
+        String::from_utf8(output).map_err(|e| e.to_string())
+    }
+
+    fn visit_rows(
+        &self,
+        start: i64,
+        end: i64,
+        mut visit: impl FnMut(Record, &rusqlite::Row<'_>) -> Result<()>,
+    ) -> Result<ProjectionStats> {
         let mut projection = Projection::default();
         // CLI status already holds a wider snapshot covering all diagnostics.
         let transaction = self
@@ -2444,20 +2489,23 @@ impl Store {
                 } else if usage.dsh.is_none() && projection.copied_message(usage.ts, selected()?) {
                     continue;
                 }
-                visit(Record {
-                    codex: usage.codex,
-                    dsh: usage.dsh,
-                    ts: usage.ts,
-                    family: usage.family,
-                    tokens: usage.tokens,
-                    id: RecordId::Codex {
-                        identity: Box::default(),
-                        ts: 0,
-                        uncached: 0,
-                        cached: 0,
-                        output: 0,
+                visit(
+                    Record {
+                        codex: usage.codex,
+                        dsh: usage.dsh,
+                        ts: usage.ts,
+                        family: usage.family,
+                        tokens: usage.tokens,
+                        id: RecordId::Codex {
+                            identity: Box::default(),
+                            ts: 0,
+                            uncached: 0,
+                            cached: 0,
+                            output: 0,
+                        },
                     },
-                });
+                    row,
+                )?;
             }
         }
         if let Some(tx) = transaction {

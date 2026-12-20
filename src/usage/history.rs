@@ -1353,6 +1353,13 @@ pub fn command(args: &[String]) -> Result<String, String> {
     let path = database_path()?;
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["weekly-data", since] => {
+            let start = since.parse::<i64>()
+                .ok()
+                .filter(|s| *s >= 0)
+                .ok_or("expected Unix start seconds")?;
+            store::Store::open_reader(&path)?.weekly_data(start)
+        }
         ["status"] => {
             if !path.exists() {
                 return Ok(serde_json::json!({
@@ -1385,7 +1392,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
                 backup.display()
             ))
         }
-        _ => Err("usage: tmux-agent-sidebar usage-history status | backup <new-path> | export <new-path> | purge --all --confirm (stop collectors first)".into()),
+        _ => Err("usage: tmux-agent-sidebar usage-history status | weekly-data <unix-start> | backup <new-path> | export <new-path> | purge --all --confirm (stop collectors first)".into()),
     }
 }
 

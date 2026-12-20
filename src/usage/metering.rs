@@ -76,7 +76,7 @@ impl Total {
             if self.unpriced > 0 { "?" } else { "" }
         )
     }
-    fn add(&mut self, meta: &EventMeta, ts: i64, tokens: Tokens) {
+    pub(super) fn add(&mut self, meta: &EventMeta, ts: i64, tokens: Tokens) {
         self.tokens.add(tokens);
         self.unknown_account |= meta.account.is_none();
         self.uncertain_identity |= meta.uncertain_identity;

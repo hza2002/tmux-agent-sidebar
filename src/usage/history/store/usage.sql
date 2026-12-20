@@ -1,7 +1,7 @@
 -- The collector only stores exceptional turn corrections on events.
 -- Old ledgers can still name an explicit compaction turn before migration.
 WITH selected AS (
-    SELECT e.record, e.event_key, e.ts, o.evidence, o.canonical,
+    SELECT e.record, e.event_key, e.ts, o.evidence, o.canonical, o.source_path, o.source_offset,
            -- A response without thread_id can use its root session as
            -- a deduplication key. Direct observations belong to the child.
            CASE WHEN json_extract(o.canonical,'$.context.parent_thread_id') IS NOT NULL
@@ -45,7 +45,7 @@ SELECT e.record, direct.value, e.canonical,
                      AND json_extract(m.evidence,'$.kind')='compacted'))
        ) END AS response, e.event_key,
        CASE WHEN e.ts>=?3 AND direct.value IS NULL AND json_extract(e.evidence,'$.parent_session') IS NULL
-            THEN e.turn END AS local_turn
+            THEN e.turn END AS local_turn, e.source_path, e.source_offset
 FROM selected e
 LEFT JOIN metadata direct ON direct.key='codex_turn:' || json_array(e.owner,e.turn)
 ORDER BY e.ts
