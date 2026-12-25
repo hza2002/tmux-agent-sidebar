@@ -13,11 +13,26 @@ building rows. These costs recur even when no hooks fired.
 Keep the hook → tmux → state → UI direction. Give each refresh a short-lived
 inventory. Decode the bulk response once, observe focus and title prerequisites
 before agent filtering, then validate bindings and build the session hierarchy.
-Collect repository facts once per distinct path for that tick and project them
-in pane order. Keep response transitions, cleanup guards, activity publication
-and rendering with their current owners. No raw rows or Git results survive
+Collect repository facts for that tick and project them in pane order.
+Keep response transitions, cleanup guards, activity publication and rendering
+with their current owners. No raw rows or Git results survive
 into the next tick. Use one startup selector so each stage includes its tested
 prerequisites and has exactly one predecessor.
+
+## Follow-up on 2026-12-25
+
+All modes can share one Git result for sibling directories in a worktree.
+Use the nearest worktree marker as a lookup hint only. Git still determines
+the repository root and branch. Resolve paths independently when discovery
+is ambiguous, an explicit Git environment overrides discovery, or a shared
+lookup has no root. Never share across linked worktrees or refresh ticks.
+The isolated refresh test checks both the number of processes and the
+per-pane branch. Revert this optimization independently if grouping diverges.
+
+Bound input draining by the same 16 ms deadline used for polling and the
+earliest pending timer. Continuous input must yield to worker results and
+scheduled refreshes. Individual handlers and synchronous refreshes can
+still exceed this budget.
 
 ## Alternatives rejected
 
@@ -46,7 +61,7 @@ step and full verification before integration.
 |---|---|---|
 | `snapshot` | Same sessions, title observations and stale candidates with and without process evidence. One decode per input row and at least 25% lower median release time on 256 synthetic rows. | `legacy` |
 | `focus` | Same focus and review behavior on private tmux. Reduce normal active-window inventory and focus reads from three clients to one. Exercise ambiguous and malformed fallback. | `snapshot` |
-| `parallel` | Same groups and overrides, one lookup per distinct path, at most four concurrent lookups. At least 20% lower median refresh time than `focus` with 16 distinct repository paths. Check single-path cost separately. | `focus` |
+| `parallel` | Same groups and overrides, one lookup per distinct worktree in the fixture, at most four concurrent lookups. At least 20% lower median refresh time than `focus` with 16 distinct repository paths. Check single-path cost separately. | `focus` |
 
 Keep legacy as the shipping default. Before changing defaults, repeat on
 supported tmux versions and both CI Linux and macOS, including focus churn

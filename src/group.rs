@@ -1,7 +1,10 @@
 use indexmap::IndexMap;
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
-use crate::git::run_git;
+use crate::git::{repo_root, run_git};
 use crate::tmux::{PaneInfo, SessionInfo};
 
 /// Per-pane git metadata resolved from the pane's working directory.
@@ -59,51 +62,39 @@ pub fn resolve_pane_git_info(path: &str) -> PaneGitInfo {
         return PaneGitInfo::default();
     }
 
-    // Single git call for all three values (one line per arg)
-    let combined = run_git(
+    // Ask for the directories first. With --revs-only an unborn HEAD
+    // omits the last line, while a non-repository fails the command.
+    let Some(output) = run_git(
         path,
         &[
             "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
             "--git-common-dir",
             "--git-dir",
+            "--abbrev-ref",
+            "--revs-only",
+            "HEAD",
         ],
-    );
-    let (branch, git_common_dir, git_dir) = match combined {
-        Some(output) => {
-            let mut lines = output.lines();
-            let b = lines.next().map(|s| s.to_string());
-            let c = lines.next().map(|s| s.to_string());
-            let d = lines.next().map(|s| s.to_string());
-            (b, c, d)
-        }
-        None => (None, None, None),
+    ) else {
+        return PaneGitInfo::default();
+    };
+    let mut lines = output.lines();
+    let (Some(common), Some(dir), Some(branch)) = (lines.next(), lines.next(), lines.next()) else {
+        // Keep the original top-level fallback for a checkout without a commit.
+        return PaneGitInfo {
+            repo_root: repo_root(path),
+            ..Default::default()
+        };
     };
 
-    let is_worktree = match (&git_common_dir, &git_dir) {
-        (Some(common), Some(dir)) => {
-            let common_path = resolve_git_path(path, common);
-            let dir_path = resolve_git_path(path, dir);
-            common_path != dir_path
-        }
-        _ => false,
-    };
-
-    // --git-common-dir returns the .git dir of the main worktree;
-    // its parent is the repo root, so worktrees share the same group key.
-    let repo_root = git_common_dir
-        .as_ref()
-        .and_then(|common| {
-            let abs = resolve_git_path(path, common);
-            abs.parent().map(|p| p.to_string_lossy().to_string())
-        })
-        .or_else(|| run_git(path, &["rev-parse", "--show-toplevel"]));
-
+    // Linked worktrees share the parent of the common Git directory.
+    let common_path = resolve_git_path(path, common);
     PaneGitInfo {
-        repo_root,
-        branch,
-        is_worktree,
+        repo_root: common_path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| repo_root(path)),
+        branch: Some(branch.to_owned()),
+        is_worktree: common != dir && common_path != resolve_git_path(path, dir),
         worktree_name: None,
     }
 }
@@ -199,7 +190,33 @@ where
     groups.sort_by_cached_key(|group| group_sort_key(group, &include));
 }
 
-/// Resolve each path once per refresh. Preserve encounter order even when
+/// A hint for sharing a lookup, never the group ID. Stop at the closest
+/// .git directory or gitfile, including nested repos and linked worktrees.
+/// Leave possible bare repos, mount boundaries and I/O errors to Git.
+fn worktree_key(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    let device = path.metadata().ok()?.dev();
+    for dir in path.ancestors() {
+        if dir != path && dir.metadata().ok()?.dev() != device {
+            return None;
+        }
+        if dir.join(".git").try_exists().ok()? {
+            return Some(dir.to_owned());
+        }
+        // A bare repository's symbolic HEAD may point at an unborn ref.
+        match dir.join("HEAD").symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve each worktree once per refresh. Preserve encounter order even when
 /// multiple workers finish out of order. Hook overrides belong to panes.
 fn repo_facts(
     sessions: &[SessionInfo],
@@ -214,15 +231,54 @@ fn repo_facts(
     {
         facts.entry(pane.path.as_str()).or_default();
     }
-    let workers = facts.len().min(4);
+    // Explicit Git discovery settings can make the answer depend on the cwd.
+    let share = facts.len() > 1
+        && [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none());
+    let mut first_path = HashMap::new();
+    let mut aliases = Vec::new();
+    let mut jobs = Vec::new();
+    for (&path, info) in &mut facts {
+        if share && let Some(key) = worktree_key(path) {
+            let first = *first_path.entry(key).or_insert(path);
+            if first != path {
+                aliases.push((path, first));
+                continue;
+            }
+        }
+        jobs.push((path, info));
+    }
+    resolve_paths(jobs, parallel, &resolve);
+    for (path, first) in aliases {
+        facts[path] = if facts[first].repo_root.is_some() {
+            facts[first].clone()
+        } else {
+            resolve(path)
+        };
+    }
+    facts
+}
+
+fn resolve_paths(
+    jobs: Vec<(&str, &mut PaneGitInfo)>,
+    parallel: bool,
+    resolve: &(impl Fn(&str) -> PaneGitInfo + Sync),
+) {
+    let workers = jobs.len().min(4);
     if !parallel || workers < 2 {
-        for (path, info) in &mut facts {
+        for (path, info) in jobs {
             *info = resolve(path);
         }
-        return facts;
+        return;
     }
 
-    let queue = std::sync::Mutex::new(facts.iter_mut());
+    let queue = std::sync::Mutex::new(jobs.into_iter());
     std::thread::scope(|scope| {
         let worker = || loop {
             // Release the lock before invoking Git.
@@ -241,7 +297,6 @@ fn repo_facts(
         }
         worker();
     });
-    facts
 }
 
 pub fn group_panes_by_repo(sessions: &[SessionInfo]) -> Vec<RepoGroup> {
@@ -366,6 +421,10 @@ mod tests {
 
     fn fixture_git(path: &std::path::Path, args: &[&str]) {
         let output = std::process::Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -418,6 +477,7 @@ mod tests {
         let worktree = resolve_pane_git_info(linked.to_str().unwrap());
         assert!(!main.is_worktree);
         assert!(worktree.is_worktree);
+        assert_eq!(worktree.branch.as_deref(), Some("HEAD"));
         assert!(main.repo_root.is_some());
         assert_eq!(main.repo_root, worktree.repo_root);
     }
@@ -491,22 +551,99 @@ mod tests {
     }
 
     #[test]
+    fn lookups_follow_nested_repos_created_between_refreshes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let repo = fixture_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        let sub = nested.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let main = root.to_str().unwrap();
+        let child = nested.to_str().unwrap();
+        let src = sub.to_str().unwrap();
+        let sessions = [test_session(vec![test_window(
+            vec![
+                test_pane("%1", src),
+                test_pane("%2", main),
+                test_pane("%3", child),
+            ],
+            true,
+        )])];
+        let refresh = |parallel, lookups| {
+            let calls = AtomicUsize::new(0);
+            let facts = repo_facts(&sessions, parallel, |path| {
+                calls.fetch_add(1, Relaxed);
+                resolve_pane_git_info(path)
+            });
+            assert_eq!(calls.into_inner(), lookups);
+            assert_eq!(facts[main].repo_root.as_deref(), Some(main));
+            assert!(facts[main].branch.is_some());
+            assert_eq!(facts[src], facts[child]);
+            facts
+        };
+        for parallel in [false, true] {
+            let facts = refresh(parallel, 1);
+            assert_eq!(facts[src], facts[main]);
+        }
+
+        fixture_git(&nested, &["init", "-q", "-b", "initial"]);
+        for parallel in [false, true] {
+            let facts = refresh(parallel, 2);
+            assert_eq!(facts[src].repo_root.as_deref(), Some(child));
+            assert_eq!(facts[src].branch, None);
+            assert!(!facts[src].is_worktree);
+        }
+    }
+
+    #[test]
+    fn nested_bare_repo_with_dangling_head_stops_worktree_discovery() {
+        let repo = fixture_repo();
+        fixture_git(repo.path(), &["init", "--bare", "-q", "bare"]);
+        let bare = repo.path().join("bare");
+        std::fs::remove_file(bare.join("HEAD")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/initial", bare.join("HEAD")).unwrap();
+        assert_eq!(worktree_key(bare.to_str().unwrap()), None);
+    }
+
+    #[test]
+    fn non_repositories_and_missing_paths_keep_their_own_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().to_str().unwrap();
+        let missing = format!("{plain}/missing");
+        let sessions = [test_session(vec![test_window(
+            vec![test_pane("%1", plain), test_pane("%2", &missing)],
+            true,
+        )])];
+        let groups = group_panes_by_repo(&sessions);
+        assert_eq!(groups.len(), 2);
+        for group in groups {
+            let (pane, info) = &group.panes[0];
+            assert_eq!(group.id(), pane.path);
+            assert_eq!(*info, PaneGitInfo::default());
+        }
+    }
+
+    #[test]
     fn parallel_grouping_preserves_worktrees_and_refreshes_branch_changes() {
         let repo = fixture_repo();
         let main = repo.path().to_str().unwrap();
         let linked = repo.path().join("linked");
         let linked = linked.to_str().unwrap();
         fixture_git(repo.path(), &["worktree", "add", "--detach", linked]);
+        std::fs::create_dir(format!("{main}/src")).unwrap();
+        std::fs::create_dir(format!("{linked}/src")).unwrap();
         let mut override_pane = test_pane("%1", main);
         override_pane.worktree.name = "hook".into();
         override_pane.worktree.branch = "override".into();
         let sessions = [test_session(vec![test_window(
             vec![
                 override_pane,
-                test_pane("%2", main),
+                test_pane("%2", &format!("{main}/src")),
                 test_pane("%3", linked),
                 test_pane("%4", ""),
                 test_pane("%5", &format!("{main}/missing")),
+                test_pane("%6", &format!("{linked}/src")),
             ],
             true,
         )])];
@@ -514,12 +651,14 @@ mod tests {
             fixture_git(repo.path(), &["checkout", "-qb", branch]);
             let groups = group_for_refresh(&sessions, true);
             assert_eq!(groups, group_panes_by_repo(&sessions));
-            let panes = &groups.iter().find(|g| g.panes.len() == 3).unwrap().panes;
+            let panes = &groups.iter().find(|g| g.panes.len() == 4).unwrap().panes;
             assert_eq!(panes[0].1.worktree_name.as_deref(), Some("hook"));
             assert_eq!(panes[0].1.branch.as_deref(), Some("override"));
             assert_eq!(panes[1].1.branch.as_deref(), Some(branch));
             assert!(!panes[1].1.is_worktree);
             assert!(panes[2].1.is_worktree);
+            assert_eq!(panes[2].1.branch.as_deref(), Some("HEAD"));
+            assert_eq!(panes[3].1, panes[2].1);
         }
     }
 

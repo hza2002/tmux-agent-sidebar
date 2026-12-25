@@ -192,6 +192,49 @@ fn fixture_git(dir: &str, args: &[&str]) {
     );
 }
 
+#[test]
+fn refresh_shares_git_queries_only_within_each_worktree() {
+    isolated(
+        "refresh_shares_git_queries_only_within_each_worktree",
+        || {
+            fs::create_dir("repo").unwrap();
+            fixture_git("repo", &["init", "-q", "-b", "main"]);
+            fixture_git("repo", &["commit", "--allow-empty", "-qm", "fixture"]);
+            fixture_git(
+                "repo",
+                &["worktree", "add", "-q", "-b", "topic", "../linked"],
+            );
+            fs::write("sidebar", "0 1 28 24").unwrap();
+            fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
+            inventory(16, |id| {
+                let root = if id % 2 == 0 { "repo" } else { "linked" };
+                let dir = format!("{root}/sub{id}");
+                fs::create_dir(&dir).unwrap();
+                dir
+            });
+            script(Path::new("git"), r#"PATH=${PATH#*:} exec git "$@""#);
+            for mode in MODES {
+                fs::write("calls", "").unwrap();
+                let mut state = state(mode);
+                assert!(state.refresh());
+                let calls = fs::read_to_string("calls").unwrap();
+                assert_eq!(calls.lines().filter(|line| *line == "git").count(), 2);
+                assert_eq!(state.repo_groups.len(), 1);
+                let panes = &state.repo_groups[0].panes;
+                assert_eq!(panes.len(), 16);
+                for (pane, git) in panes {
+                    let linked = pane.path.contains("/linked/");
+                    assert_eq!(git.is_worktree, linked);
+                    assert_eq!(
+                        git.branch.as_deref(),
+                        Some(if linked { "topic" } else { "main" })
+                    );
+                }
+            }
+        },
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Tick {
     Regular,
@@ -229,13 +272,11 @@ fn queue_down() -> std::sync::mpsc::Receiver<(Instant, isize)> {
     rx
 }
 
-fn inventory(panes: usize, repos: usize, paths: usize) {
+fn inventory(panes: usize, directory: impl Fn(usize) -> String) {
     let mut rows = vec![row(0, false, true, "")];
     let mut processes = String::new();
     for id in 1..=panes {
-        let index = (id - 1) % paths;
-        let prefix = if index < repos { "repo" } else { "linked" };
-        let dir = fs::canonicalize(format!("{prefix}{index}")).unwrap();
+        let dir = fs::canonicalize(directory(id)).unwrap();
         rows.push(row(id, id == 1, true, dir.to_str().unwrap()));
         processes.push_str(&format!(
             "{} 1 Wed Nov 11 22:00:01 2026 claude claude\n",
@@ -269,7 +310,11 @@ fn refresh_sample(state: &mut AppState, tick: Tick) -> (Duration, Option<Duratio
 }
 
 fn measure(panes: usize, repos: usize, paths: usize, tick: Tick) {
-    inventory(panes, repos, paths);
+    inventory(panes, |id| {
+        let index = (id - 1) % paths;
+        let prefix = if index < repos { "repo" } else { "linked" };
+        format!("{prefix}{index}")
+    });
     // Only the first warmup counts commands. Remove the Git wrapper for
     // normal timings so each extra lookup costs a real Git invocation.
     let probe = match tick {
