@@ -16,12 +16,13 @@ pub(crate) fn is_foldable_idle(pane: &PaneInfo) -> bool {
 
 impl AppState {
     pub(crate) fn repo_idle_count(&self, group: &RepoGroup) -> usize {
+        if !self.global.status_filter.matches(&PaneStatus::Idle) {
+            return 0;
+        }
         group
             .panes
             .iter()
-            .filter(|(pane, _)| {
-                self.global.status_filter.matches(&pane.status) && is_foldable_idle(pane)
-            })
+            .filter(|(pane, _)| is_foldable_idle(pane))
             .count()
     }
 
@@ -33,21 +34,23 @@ impl AppState {
             .unwrap_or(self.global.idle_collapsed)
     }
 
-    pub(crate) fn pane_visible_in_repo(&self, group: &RepoGroup, pane: &PaneInfo) -> bool {
-        self.global.status_filter.matches(&pane.status)
-            && !(self.repo_idle_collapsed(group.id()) && is_foldable_idle(pane))
+    pub(crate) fn pane_visible_in_repo(&self, pane: &PaneInfo, collapsed: bool) -> bool {
+        self.global.status_filter.matches(&pane.status) && !(collapsed && is_foldable_idle(pane))
     }
 
     pub(crate) fn visible_row_targets(&self) -> Vec<RowTarget> {
         let mut targets = Vec::new();
         for group in self.ordered_visible_repo_groups() {
-            if self.repo_idle_count(group) > 0 && self.repo_idle_collapsed(group.id()) {
+            // Resolving a non-Git group's ID scans its panes.
+            let repo_id = group.id();
+            let collapsed = self.repo_idle_collapsed(repo_id);
+            if collapsed && self.repo_idle_count(group) > 0 {
                 targets.push(RowTarget::Repo {
-                    repo_id: group.id().to_string(),
+                    repo_id: repo_id.to_string(),
                 });
             }
             for (pane, _) in &group.panes {
-                if self.pane_visible_in_repo(group, pane) {
+                if self.pane_visible_in_repo(pane, collapsed) {
                     targets.push(RowTarget::Pane {
                         pane_id: pane.pane_id.clone(),
                     });

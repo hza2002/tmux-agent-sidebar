@@ -47,10 +47,13 @@ pub(super) fn measure(
     for group in state.ordered_visible_repo_groups() {
         let start = line_to_row.len();
         let idle_count = state.repo_idle_count(group);
-        let collapsed = idle_count > 0 && state.repo_idle_collapsed(group.id());
-        if idle_count > 0 {
-            repo_fold_lines.push((start, group.id().to_string()));
-        }
+        let collapsed = if idle_count > 0 {
+            let repo_id = group.id();
+            repo_fold_lines.push((start, repo_id.to_string()));
+            state.repo_idle_collapsed(repo_id)
+        } else {
+            false
+        };
         rows.push((
             start,
             Row::Header(group, if collapsed { idle_count } else { 0 }),
@@ -64,14 +67,7 @@ pub(super) fn measure(
         }
 
         for (pane, git) in &group.panes {
-            // An expanded group only needs the status filter. Looking up its
-            // fold state per pane would rescan every path in a non-Git group.
-            let visible = if collapsed {
-                state.pane_visible_in_repo(group, pane)
-            } else {
-                state.global.status_filter.matches(&pane.status)
-            };
-            if !visible {
+            if !state.pane_visible_in_repo(pane, collapsed) {
                 continue;
             }
             let start = line_to_row.len();
@@ -373,6 +369,63 @@ mod tests {
         let collected = collect(&state, 40);
         assert_eq!(collected.pending_spawn.len(), 3);
     }
+
+    #[test]
+    fn non_git_fold_preserves_selection_and_click_targets_across_filters() {
+        use crate::state::{RepoFilter, RowTarget};
+
+        let mut state = AppState::new("%0".into());
+        state.repo_groups = vec![RepoGroup {
+            name: "tmp/repo".into(),
+            has_focus: false,
+            panes: vec![
+                (make_pane("%1", PaneStatus::Running), PaneGitInfo::default()),
+                (make_pane("%2", PaneStatus::Idle), PaneGitInfo::default()),
+                (make_pane("%3", PaneStatus::Idle), PaneGitInfo::default()),
+            ],
+        }];
+        state.focus_state.sidebar_focused = true;
+        state.global.repo_filter = RepoFilter::Repo("/tmp/repo".into());
+        state.rebuild_row_targets();
+        state.global.selected_pane_row = 2;
+        state.toggle_selected_repo_idle();
+
+        let plan = measure(&state, 20, Vec::new());
+        assert_eq!(plan.selected, Some(0..1));
+        let rows = plan.render(0..20);
+        let lines: Vec<_> = rows
+            .lines
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        insta::assert_snapshot!(lines.join("\n"), @"
+        tmp/repo ▸  2
+           claude
+        ");
+        assert_eq!(
+            state.layout.pane_row_targets,
+            [
+                RowTarget::Repo {
+                    repo_id: "/tmp/repo".into()
+                },
+                RowTarget::Pane {
+                    pane_id: "%1".into()
+                },
+            ]
+        );
+        assert_eq!(rows.line_to_row, [Some(0), Some(1)]);
+        assert_eq!(rows.repo_fold_lines, [(0, "/tmp/repo".into())]);
+        assert!(rows.pending_spawn.is_empty());
+
+        state.global.status_filter = StatusFilter::Running;
+        state.rebuild_row_targets();
+        let plan = measure(&state, 20, Vec::new());
+        assert_eq!(plan.selected, Some(1..2));
+        assert_eq!(plan.line_to_row, [None, Some(0)]);
+        assert!(plan.repo_fold_lines.is_empty());
+        assert_eq!(state.layout.pane_row_targets[0].pane_id(), Some("%1"));
+    }
+
     #[test]
     fn idle_folds_keep_mixed_work_visible_and_all_idle_repos_on_one_row() {
         let mut state = AppState::new("%0".into());
