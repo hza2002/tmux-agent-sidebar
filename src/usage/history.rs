@@ -742,7 +742,7 @@ fn read_health(
     health.last_success = db.get_meta("last_success")?.and_then(|s| s.parse().ok());
     health.available = !health.importing || health.last_success.is_some();
     if !health.importing {
-        let parents = db.unresolved_parent_count()?;
+        let parents = db.cached_unresolved_parent_count()?;
         if parents > 0 {
             health.notice = Some("用量历史不完整".into());
             health.details.push(format!("{parents} fork replay record(s) have no available parent evidence; totals may contain duplicates."));

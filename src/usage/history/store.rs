@@ -52,12 +52,16 @@ const UNRESOLVED_PARENTS: &str = "
     SELECT count(*) FROM observations o
     WHERE json_extract(o.evidence,'$.kind')='token_count'
       AND json_extract(o.evidence,'$.parent_session') IS NOT NULL
-      AND json_extract(o.related_key,'$[1]')=json_extract(o.evidence,'$.parent_session')
+      -- CASE keeps SQLite from decoding evidence before the index-only
+      -- lookup. An exact parent resolves the link without reading either row.
+      AND CASE WHEN EXISTS (SELECT 1 FROM observations parent WHERE parent.event_key=o.related_key)
+               THEN 0
+               ELSE json_extract(o.related_key,'$[1]')=json_extract(o.evidence,'$.parent_session')
+          END
       AND NOT EXISTS (
-          SELECT 1 FROM observations parent WHERE parent.event_key=o.related_key OR
-          (parent.related_key=o.related_key
-           AND json_extract(parent.evidence,'$.session')=json_extract(o.evidence,'$.parent_session')
-           AND json_extract(parent.evidence,'$.parent_session') IS NOT json_extract(o.evidence,'$.parent_session'))
+          SELECT 1 FROM observations parent WHERE parent.related_key=o.related_key
+            AND json_extract(parent.evidence,'$.session')=json_extract(o.evidence,'$.parent_session')
+            AND json_extract(parent.evidence,'$.parent_session') IS NOT json_extract(o.evidence,'$.parent_session')
       )";
 
 /// Aggregation reads countable fields only. The ledger has already resolved
@@ -1355,11 +1359,19 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.unresolved_parent_count().unwrap(), 2);
+        // Cache the missing links on both connections before the late parent arrives.
+        let reader = Store::open_reader(&store.path).unwrap();
+        for db in [&store, &reader] {
+            assert_eq!(db.cached_unresolved_parent_count().unwrap(), 2);
+        }
         let (path, parent) = parse("parent", None, true);
         store
             .apply_batch(&path, None, &parent, &checkpoint(100), &[])
             .unwrap();
         assert_eq!(store.unresolved_parent_count().unwrap(), 0);
+        for db in [&store, &reader] {
+            assert_eq!(db.cached_unresolved_parent_count().unwrap(), 0);
+        }
         assert_eq!(store.pending_response_count().unwrap(), 0);
         assert_eq!(count(&store, "events"), 1);
     }
@@ -1413,9 +1425,17 @@ struct SpoolState {
     deferred: BTreeMap<PathBuf, DeferredObservation>,
 }
 
+#[derive(Clone, Copy)]
+struct ParentCount {
+    publication: (bool, i64),
+    data_version: i64,
+    count: u64,
+}
+
 pub(super) struct Store {
     confirmations: Confirmations,
     spool: std::cell::RefCell<SpoolState>,
+    parent_count: std::cell::Cell<Option<ParentCount>>,
     connection: Connection,
     path: PathBuf,
     _lock: Option<CollectorLock>,
@@ -1599,6 +1619,7 @@ impl Store {
             path: path.to_path_buf(),
             confirmations: Confirmations::load(path),
             spool: Default::default(),
+            parent_count: Default::default(),
             _lock: Some(lock),
             snapshot: Default::default(),
         };
@@ -1639,6 +1660,7 @@ impl Store {
             path: path.to_path_buf(),
             confirmations: Confirmations::load(path),
             spool: Default::default(),
+            parent_count: Default::default(),
             _lock: None,
             snapshot: Default::default(),
         })
@@ -1849,6 +1871,9 @@ impl Store {
         batch_offset: u64,
         now: i64,
     ) -> Result<()> {
+        if evidence.is_empty() {
+            return Ok(());
+        }
         let mut affected = std::collections::BTreeSet::new();
         let mut revision_keys = std::collections::HashSet::new();
         // A DSH batch belongs to exactly one session file.
@@ -1871,6 +1896,19 @@ impl Store {
         } else {
             None
         };
+        // Compile repeated queries once per batch. Replays can skip the
+        // source revision lookup and insert entirely.
+        let prepare = |query| transaction.prepare(query).map_err(sql);
+        let mut find_existing = prepare(
+            "SELECT id,event_key FROM observations
+             WHERE canonical_hash=?1 AND canonical=?2 AND (
+                ?4 IS NULL OR
+                (event_key=?3 AND (related_key IS NULL OR related_key IN (event_key,?4)
+                    OR json_extract(evidence,'$.related_key')=?4)) OR
+                (event_key=?4 AND (related_key IS NULL OR related_key IN (event_key,?3)))
+             ) LIMIT 1",
+        )?;
+        let mut insert_statements = None;
         for item in evidence {
             if inherited.is_some_and(|cut| item.offset <= cut) {
                 continue;
@@ -1883,15 +1921,8 @@ impl Store {
             // when both endpoints are occupied. Never erase an existing link.
             // A source revision links to its predecessor in the column, but
             // retains the original pair in its encoded evidence on replay.
-            let existing: Option<(i64, String)> = transaction
+            let existing: Option<(i64, String)> = find_existing
                 .query_row(
-                    "SELECT id,event_key FROM observations
-                     WHERE canonical_hash=?1 AND canonical=?2 AND (
-                        ?4 IS NULL OR
-                        (event_key=?3 AND (related_key IS NULL OR related_key IN (event_key,?4)
-                            OR json_extract(evidence,'$.related_key')=?4)) OR
-                        (event_key=?4 AND (related_key IS NULL OR related_key IN (event_key,?3)))
-                     ) LIMIT 1",
                     params![hash, item.canonical, item.key, item.related_key],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -1911,7 +1942,21 @@ impl Store {
             } else {
                 let source_offset =
                     i64::try_from(item.offset).map_err(|_| "source offset exceeds SQLite range")?;
-                let mut candidates=transaction.prepare("SELECT event_key,evidence FROM observations WHERE source_path=?1 AND source_offset=?2 AND event_key<>?3 AND canonical<>?4 ORDER BY id").map_err(sql)?;
+                let (candidates, insert_observation) = match &mut insert_statements {
+                    Some(statements) => statements,
+                    None => insert_statements.insert((
+                        prepare(
+                            "SELECT event_key,evidence FROM observations
+                             WHERE source_path=?1 AND source_offset=?2 AND event_key<>?3 AND canonical<>?4
+                             ORDER BY id",
+                        )?,
+                        prepare(
+                            "INSERT INTO observations(event_key,canonical,canonical_hash,evidence,
+                                source_path,source_offset,observed_at,related_key)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                        )?,
+                    )),
+                };
                 let rows = candidates
                     .query_map(
                         params![path, source_offset, item.key, item.canonical],
@@ -1935,7 +1980,18 @@ impl Store {
                     .ok_or("metering evidence is not an object")?
                     .remove("canonical");
                 let encoded = serde_json::to_string(&encoded).map_err(|e| e.to_string())?;
-                transaction.execute("INSERT INTO observations(event_key,canonical,canonical_hash,evidence,source_path,source_offset,observed_at,related_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![item.key,item.canonical,hash,encoded,path,source_offset,now,related_key]).map_err(sql)?;
+                insert_observation
+                    .execute(params![
+                        item.key,
+                        item.canonical,
+                        hash,
+                        encoded,
+                        path,
+                        source_offset,
+                        now,
+                        related_key
+                    ])
+                    .map_err(sql)?;
             }
             affected.insert(item.key.clone());
             if let Some(key) = &related_key {
@@ -1958,6 +2014,18 @@ impl Store {
                 )?;
             }
         }
+        // Free SQLite's statement buffers before preparing the reconciliation queries.
+        drop((find_existing, insert_statements));
+        let mut observations = prepare(
+            "SELECT id,canonical,evidence,related_key FROM observations
+             WHERE event_key=?1 OR related_key=?1 ORDER BY id",
+        )?;
+        let mut claude_links = None;
+        let mut delete_event = prepare("DELETE FROM events WHERE event_key=?1")?;
+        let mut insert_event = prepare(
+            "INSERT INTO events(event_key,ts,record,observation_id,preference)
+             VALUES(?1,?2,?3,?4,?5)",
+        )?;
         let mut reconciled = std::collections::HashSet::new();
         for key in affected {
             if reconciled.contains(&key) {
@@ -1978,8 +2046,7 @@ impl Store {
                 }
                 for key in pending {
                     loaded.insert(key.clone());
-                    let mut statement = transaction.prepare("SELECT id,canonical,evidence,related_key FROM observations WHERE event_key=?1 OR related_key=?1 ORDER BY id").map_err(sql)?;
-                    let rows = statement
+                    let rows = observations
                         .query_map([key], |row| {
                             Ok((
                                 row.get::<_, i64>(0)?,
@@ -2003,7 +2070,15 @@ impl Store {
                         if item.source == "claude"
                             && let (Some(message), Some(session)) = (&item.message, &item.session)
                         {
-                            let mut linked = transaction.prepare("SELECT event_key FROM observations WHERE json_extract(evidence,'$.message')=?1 AND json_extract(evidence,'$.session')=?2 AND (?3 OR json_extract(evidence,'$.sidechain')=1)").map_err(sql)?;
+                            let linked = match &mut claude_links {
+                                Some(statement) => statement,
+                                None => claude_links.insert(prepare(
+                                    "SELECT event_key FROM observations
+                                     WHERE json_extract(evidence,'$.message')=?1
+                                       AND json_extract(evidence,'$.session')=?2
+                                       AND (?3 OR json_extract(evidence,'$.sidechain')=1)",
+                                )?),
+                            };
                             let linked_keys = linked
                                 .query_map(
                                     params![message, session, item.sidechain == Some(true)],
@@ -2061,9 +2136,7 @@ impl Store {
                     // ensuring their unresolved conflict is still counted once.
                     for key in &keys {
                         if key != survivor {
-                            transaction
-                                .execute("DELETE FROM events WHERE event_key=?1", [key])
-                                .map_err(sql)?;
+                            delete_event.execute([key]).map_err(sql)?;
                         }
                     }
                     if let Some((_, item)) = group.iter().find(|(row, _)| row == id) {
@@ -2078,11 +2151,17 @@ impl Store {
                     .get(selection.selected)
                     .ok_or("invalid evidence selection")?;
                 for key in &keys {
-                    transaction
-                        .execute("DELETE FROM events WHERE event_key=?1", [key])
-                        .map_err(sql)?;
+                    delete_event.execute([key]).map_err(sql)?;
                 }
-                transaction.execute("INSERT INTO events(event_key,ts,record,observation_id,preference) VALUES(?1,?2,?3,?4,?5)",params![selection.key,record.ts,encoded_record,observation,item.preference]).map_err(sql)?;
+                insert_event
+                    .execute(params![
+                        selection.key,
+                        record.ts,
+                        encoded_record,
+                        observation,
+                        item.preference
+                    ])
+                    .map_err(sql)?;
                 projection::resolve_turn(transaction, &selection.key, item, &items)?;
             }
         }
@@ -2188,7 +2267,28 @@ impl Store {
         })
     }
 
-    pub(super) fn unresolved_parent_count(&self) -> Result<u64> {
+    /// Parent links depend only on stored evidence, independent of time and account.
+    /// As with usage totals, check both local publications and external commits.
+    /// CLI status always runs the query inside its own read transaction.
+    pub(super) fn cached_unresolved_parent_count(&self) -> Result<u64> {
+        let publication = self.publication_version()?;
+        let data_version = self.data_version()?;
+        if let Some(cached) = self.parent_count.get()
+            && cached.publication == publication
+            && cached.data_version == data_version
+        {
+            return Ok(cached.count);
+        }
+        let count = self.unresolved_parent_count()?;
+        self.parent_count.set(Some(ParentCount {
+            publication,
+            data_version,
+            count,
+        }));
+        Ok(count)
+    }
+
+    fn unresolved_parent_count(&self) -> Result<u64> {
         self.connection
             .query_row(UNRESOLVED_PARENTS, [], |row| row.get::<_, i64>(0))
             .map(|n| n as u64)
