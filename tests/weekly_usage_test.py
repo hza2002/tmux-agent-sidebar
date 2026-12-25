@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -14,7 +15,64 @@ def event(i):
     return Event(str(i), "one", i, "gpt-6.3-astra", "default", 10, 10000, i, "pro")
 
 
+def rollout_line(**limits):
+    item = {"type": "event_msg", "timestamp": "1970-01-01T00:00:01Z",
+            "payload": {"type": "token_count", "rate_limits": limits}}
+    return json.dumps(item).encode() + b"\n"
+
+
 class WeeklyUsageTest(unittest.TestCase):
+    def test_property_weekly_slot_selection(self):
+        valid = {"window_minutes": 10080, "used_percent": 0, "resets_at": 2}
+        slots = [
+            (valid, (2, 0, None)),
+            (dict(valid, used_percent=12.5), (2, 12.5, None)),
+            (dict(valid, used_percent=100, resets_at=604861), (604861, 100, None)),
+            (None, None), ("invalid", None), ({"window_minutes": 10080}, None),
+            (dict(valid, window_minutes=300), None),
+            (dict(valid, used_percent=True), None), (dict(valid, used_percent="0"), None),
+            (dict(valid, used_percent=-0.1), None), (dict(valid, used_percent=100.1), None),
+            (dict(valid, resets_at=1), None), (dict(valid, resets_at=604862), None),
+            (dict(valid, resets_at=2.5), None),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            for (a, first), (b, second) in product(slots, repeat=2):
+                path.write_bytes(rollout_line(primary=a, secondary=b))
+                with self.subTest(primary=a, secondary=b):
+                    self.assertEqual(snapshot(dict(path=path, offset=0, ts=1)), first or second)
+
+    def test_property_archive_ignores_malformed_plans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            archive = path.with_suffix(".sqlite3")
+            rows = []
+            plans = ["pro", None, False, 1, ["private"], {"private": 1}]
+            with path.open("wb") as source:
+                for i, plan in enumerate(plans):
+                    row = dict(key=str(i), path=str(path), offset=source.tell(), ts=1,
+                               account="one", model="m", tier="default", usd=1)
+                    rows.append(json.dumps(row))
+                    window = {"window_minutes": 10080, "resets_at": 10000, "used_percent": i}
+                    source.write(rollout_line(plan_type=plan, primary=window))
+            with patch("weekly_usage.subprocess.check_output", return_value="\n".join(rows).encode()):
+                events = list(local_events(0, archive))
+                self.assertEqual([e.plan for e in events], ["pro"] + [None] * (len(plans) - 1))
+                self.assertEqual(archive_quota(events, archive), len(plans))
+                path.unlink()
+                self.assertEqual(list(local_events(0, archive)), events)
+
+    def test_property_change_alert_includes_exact_twenty_percent(self):
+        # 19.99 and 20.01 both display as 20.0, but only the latter triggers an alert.
+        for price, direction, step in product([1, 1.2, 0.01], [-1, 1], [19.99, 20, 20.01]):
+            before = [replace(event(i), usd=price) for i in range(27)]
+            after = [replace(e, key="next-" + e.key, ts=e.ts + 500, reset=20000,
+                             usd=price * (100 + direction * step) / 100) for e in before]
+            with self.subTest(price=price, direction=direction, step=step):
+                _, row = report(before + after, now=600)
+                expected = f"{direction * step:+.1f}" + ("!" if step >= 20 else "")
+                self.assertEqual(row["change%"], expected)
+
     def test_only_matching_weekly_snapshot(self):
         limits = {"primary": {"window_minutes": 300},
                   "secondary": {"window_minutes": 10080, "used_percent": 32, "resets_at": 604800}}

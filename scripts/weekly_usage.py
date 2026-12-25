@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import statistics
@@ -53,13 +54,17 @@ def snapshot(row):
         limits = payload.get("rate_limits") or {}
         if limits.get("limit_id") not in (None, "codex"):
             return None
+        plan = limits.get("plan_type")
         for slot in ("primary", "secondary"):
-            w = limits.get(slot) or {}
-            if w.get("window_minutes") != 10080:
+            w = limits.get(slot)
+            if not isinstance(w, dict) or w.get("window_minutes") != 10080:
                 continue
-            reset, pct = w["resets_at"], w["used_percent"]
+            reset, pct = w.get("resets_at"), w.get("used_percent")
+            # JSON booleans are not quota measurements, even though bool subclasses int.
+            if type(reset) is not int or type(pct) not in (int, float):
+                continue
             if row["ts"] < reset <= row["ts"] + WEEK + 60 and 0 <= pct <= 100:
-                return reset, pct, limits.get("plan_type")
+                return reset, pct, plan if isinstance(plan, str) else None
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
@@ -194,7 +199,8 @@ def report(events, now=None):
             if key in previous:
                 delta = 100 * (value / previous[key] - 1)
                 change = "0.0" if abs(delta) < 0.05 else f"{delta:+.1f}"
-                if abs(delta) >= 20:
+                # Both 0.8 and 1.2 can yield a change just below 20% in binary.
+                if abs(delta) >= 20 or math.isclose(abs(delta), 20, rel_tol=1e-12):
                     change += "!"
             previous[key] = value
         yield {
