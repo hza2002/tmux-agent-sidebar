@@ -11,10 +11,10 @@ use super::{AppState, PaneRuntimeState};
 /// Cumulative rollout stages, selected once at sidebar startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {
-    #[default]
     Legacy,
     Snapshot,
     Focus,
+    #[default]
     Parallel,
 }
 
@@ -23,8 +23,8 @@ impl RefreshMode {
         match value {
             Some("snapshot") => Self::Snapshot,
             Some("focus") => Self::Focus,
-            Some("parallel") => Self::Parallel,
-            _ => Self::Legacy,
+            Some("legacy") => Self::Legacy,
+            _ => Self::default(),
         }
     }
 }
@@ -605,14 +605,18 @@ mod tests {
     use crate::tmux::{AgentType, PaneInfo, PaneStatus, SessionInfo, WindowInfo, test_pane};
 
     #[test]
-    fn refresh_requires_an_explicit_mode() {
+    fn refresh_defaults_to_parallel_and_allows_rollback() {
         assert_eq!(RefreshMode::from_option(Some("focus")), RefreshMode::Focus);
         assert_eq!(
             RefreshMode::from_option(Some("parallel")),
             RefreshMode::Parallel
         );
-        for value in [None, Some("legacy"), Some(""), Some("snapshots")] {
-            assert_eq!(RefreshMode::from_option(value), RefreshMode::Legacy);
+        assert_eq!(
+            RefreshMode::from_option(Some("legacy")),
+            RefreshMode::Legacy
+        );
+        for value in [None, Some(""), Some("snapshots")] {
+            assert_eq!(RefreshMode::from_option(value), RefreshMode::Parallel);
         }
         assert_eq!(
             RefreshMode::from_option(Some("snapshot")),

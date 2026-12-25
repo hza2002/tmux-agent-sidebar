@@ -93,6 +93,10 @@ fn state(mode: RefreshMode) -> AppState {
 }
 
 fn row(id: usize, active: bool, window_active: bool, repo: &str) -> String {
+    row_fields(id, active, window_active, repo).join("|")
+}
+
+fn row_fields(id: usize, active: bool, window_active: bool, repo: &str) -> Vec<String> {
     let mut fields = vec![String::new(); 37];
     fields[0] = "main".into();
     fields[1] = "@0".into();
@@ -108,7 +112,7 @@ fn row(id: usize, active: bool, window_active: bool, repo: &str) -> String {
         fields[9] = "claude".into();
         fields[21] = repo.into();
     }
-    fields.join("|")
+    fields
 }
 
 #[test]
@@ -171,6 +175,38 @@ fn refresh_focus() {
             "list-panes -a\ndisplay-message -t\n"
         );
     });
+}
+
+#[test]
+fn refresh_rechecks_focus_before_reviewing_or_parking_replies() {
+    isolated(
+        "refresh_rechecks_focus_before_reviewing_or_parking_replies",
+        || {
+            fs::write("sidebar", "0 1 28 24").unwrap();
+            // The inventory saw %1. While ps ran the user switched to %2.
+            fs::write("window", "%0|0|/sidebar\n%1|0|/old\n%2|1|/new\n").unwrap();
+            for reason in ["response_ready", "response_reviewing"] {
+                let mut fields = row_fields(2, false, true, "");
+                fields[7] = "waiting".into();
+                fields[18] = reason.into();
+                fs::write(
+                    "panes",
+                    [
+                        row(0, false, true, ""),
+                        row(1, true, true, ""),
+                        fields.join("|"),
+                    ]
+                    .join("\n"),
+                )
+                .unwrap();
+                for mode in [RefreshMode::Focus, RefreshMode::Parallel] {
+                    let mut state = state(mode);
+                    assert!(state.refresh());
+                    assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%2"));
+                }
+            }
+        },
+    );
 }
 
 fn fixture_git(dir: &str, args: &[&str]) {
@@ -391,7 +427,7 @@ fn measure(panes: usize, repos: usize, paths: usize, tick: Tick) {
 }
 
 fn benchmark_fixture() {
-    assert_eq!(RefreshMode::default(), RefreshMode::Legacy);
+    assert_eq!(RefreshMode::default(), RefreshMode::Parallel);
     for id in 0..16 {
         let dir = format!("repo{id}");
         fs::create_dir(&dir).unwrap();

@@ -85,9 +85,10 @@ Owns the single bulk tmux query and conversion into typed pane/session data.
 The [staged refresh](../decisions/2026-12-19-refresh-snapshot.md) shares one
 decoded inventory among title observation, binding validation and grouping
 into sessions. The legacy rollout path shares the same validation rules.
-In `focus` mode the unfiltered rows also supply window and active pane
+In `focus` and `parallel` modes the unfiltered rows also supply window and active pane
 observations. Ambiguous, incomplete and linked inventories retain targeted
-probes. The active path for Git is always the raw pane path.
+probes. Windows with ready or reviewing replies also recheck focus after
+process discovery. The active path for Git is always the raw pane path.
 
 Invariants:
 

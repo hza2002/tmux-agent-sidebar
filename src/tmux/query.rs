@@ -377,6 +377,14 @@ impl SidebarFocus {
             if row[WINDOW_ACTIVE] != target[WINDOW_ACTIVE] {
                 return None;
             }
+            // A process scan can outlast a focus change. Probe again before updating replies.
+            if matches!(
+                row[OFFSET + pane_line_field::WAIT_REASON].as_str(),
+                super::types::WAIT_REASON_RESPONSE_READY
+                    | super::types::WAIT_REASON_RESPONSE_REVIEWING
+            ) {
+                return None;
+            }
             match row[ACTIVE].as_str() {
                 "0" => (),
                 "1" if active.is_none() => active = Some(row),

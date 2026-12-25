@@ -1,11 +1,51 @@
 # Measuring the staged refresh
 
 See the [decision and rollback table](../decisions/2026-12-19-refresh-snapshot.md).
-Keep the default at `legacy` until the promotion checks pass. The intended
+The default is now `parallel`. The intended
 steady state has one observation per tick, explicit validation before
 effects, and a deterministic projection from repository facts to rows.
 The first three stages cut repeated work. They leave the scheduling and
 durable write boundaries in place.
+
+## Private tmux validation on 2026-12-25
+
+Five synthetic agents ran in separate Git repositories on a private server.
+Each mode exercised sidebar focus, inactive and linked windows, and reply
+review and parking. During a 300 ms process scan, switch A → B → A → B
+with a reply ready on B. Before the targeted recheck, `focus` and `parallel`
+still reported A. All four modes now review B in the same refresh. With no
+reply transitions, focus changes after inventory can wait until the next
+tick. Switching during Git resolution converged on the next tick in all modes.
+
+Median release refresh duration in ms, six ordinary samples and four with
+40 ms added to each Git invocation. These small samples include real tmux
+and process discovery. The timer excludes rendering and input handling.
+
+| Platform | legacy | parallel | legacy delayed | parallel delayed |
+|---|---:|---:|---:|---:|
+| macOS 3.8a | 130.03 | 89.31 | 379.36 | 189.22 |
+| macOS 3.8 fork | 128.63 | 96.02 | 374.83 | 192.67 |
+| Linux 3.8a | 21.94 | 16.98 | 236.81 | 103.47 |
+| Linux 3.6 | 23.93 | 19.15 | 244.72 | 106.35 |
+
+### Input during Git resolution
+
+In the release sidebar on private tmux 3.8a, open the spawn input with
+`n`. Have the Git wrapper touch a marker at lookup start. As soon as the
+marker appears, use `send-keys -l` to type a unique four-character string
+and poll `capture-pane -p` until it appears. Clear the string without
+submitting. Medians over five trials include tmux client and polling costs.
+They measure screen contents in tmux, excluding terminal display latency.
+
+| Platform | parallel | parallel with 40 ms per Git call | legacy with 40 ms per Git call |
+|---|---:|---:|---:|
+| Linux | 4.9 ms | 87.7 ms | 220.4 ms |
+| macOS | 34.2 ms | 116.7 ms | unmeasured |
+
+The delayed case shows synchronous blocking. Ordinary Linux lookups left
+little delay in this fixture. On macOS even unsynchronized control samples
+varied from 19 to 172 ms. Profile the rest of the tick before attributing
+ordinary stalls to Git. Revisit a worker if slow storage is common.
 
 ## Reproduction and limits
 
@@ -42,7 +82,7 @@ gave the following p50 / p95 in ms with empty ps output (40 samples).
 
 The expanded fixture supplies one synthetic Claude process per agent pane,
 plus a separate sidebar row. The first mode rotates each round, starting
-with the shipping default `legacy`. The timer covers `AppState::refresh`.
+with the historical default `legacy`. The timer covers `AppState::refresh`.
 Every tick checks the active window, focus, pane and group counts, Git roots
 and linked worktree count. The full ordered groups must match `legacy`.
 Scan rows force the ten-second port sweep and verify the synthetic listener.
@@ -131,10 +171,8 @@ path can still block every mode.
   Preserve per-path branch identity and avoid a cross-tick cache. If slow
   Git remains a problem, measure key-to-frame latency on private servers
   before considering a worker for read-only Git resolution.
-* Keep `legacy` as the default pending live focus churn and review checks
-  on Linux and macOS. The benchmark sets no tmux options. To roll back an
-  opt-in, step back `parallel` → `focus` → `snapshot` → `legacy` with
-  `@sidebar_refresh_mode`, or unset it, then restart the sidebar.
+* To roll back, set `@sidebar_refresh_mode` to `legacy` and restart the
+  sidebar. Unsetting the option restores `parallel` on restart.
 
 **Verification.** The focused tests, benchmarks and a separate release build
 passed. `./scripts/verify.sh full` passed formatting, strict Clippy and 11
