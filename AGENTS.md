@@ -7,6 +7,11 @@ This repository is an independently evolving fork of
 and long-term maintainability. Upstream is a reference and a source of selected
 fixes and features, not a version or architecture this repository must track.
 
+The owner is currently the only user. Backward compatibility is not required.
+Replace obsolete configurations and interfaces directly. Do not retain aliases,
+fallbacks, or parallel implementations solely for backward compatibility.
+Preserve user data and document breaking changes and migration steps.
+
 ## Non-Negotiable Rules
 
 - Preserve useful module boundaries and explicit data flow. Structural changes
