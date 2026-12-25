@@ -1,12 +1,106 @@
+use std::ops::Range;
+
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
 
-use super::SPAWN_BUTTON;
-use super::row;
+use super::{SPAWN_BUTTON, row};
+use crate::group::{PaneGitInfo, RepoGroup};
 use crate::state::{AppState, Focus};
+use crate::tmux::PaneInfo;
 use crate::ui::text::{display_width, truncate_to_width};
+
+enum Row<'a> {
+    Header(&'a RepoGroup, usize),
+    Pane(&'a PaneInfo, &'a PaneGitInfo),
+}
+
+/// Frame-local references and absolute line numbers, before viewport clipping.
+pub(super) struct RowPlan<'a> {
+    state: &'a AppState,
+    width: usize,
+    // Absolute first line of each header or pane, in display order.
+    rows: Vec<(usize, Row<'a>)>,
+    pub line_to_row: Vec<Option<usize>>,
+    repo_fold_lines: Vec<(usize, String)>,
+    pub selected: Option<Range<usize>>,
+    expanded_prompt: Vec<String>,
+}
+
+pub(super) fn measure(
+    state: &AppState,
+    width: u16,
+    mut line_to_row: Vec<Option<usize>>,
+) -> RowPlan<'_> {
+    line_to_row.clear();
+    let mut rows =
+        Vec::with_capacity(state.layout.pane_row_targets.len() + state.repo_groups.len());
+    let mut repo_fold_lines = Vec::new();
+    let cursor = (state.focus_state.sidebar_focused && state.focus_state.focus == Focus::Panes)
+        .then_some(state.global.selected_pane_row);
+    let mut selected = None;
+    let mut expanded_prompt = Vec::new();
+    let mut row_index = 0;
+    let width = usize::from(width);
+
+    for group in state.ordered_visible_repo_groups() {
+        let start = line_to_row.len();
+        let idle_count = state.repo_idle_count(group);
+        let collapsed = idle_count > 0 && state.repo_idle_collapsed(group.id());
+        if idle_count > 0 {
+            repo_fold_lines.push((start, group.id().to_string()));
+        }
+        rows.push((
+            start,
+            Row::Header(group, if collapsed { idle_count } else { 0 }),
+        ));
+        line_to_row.push(collapsed.then_some(row_index));
+        if collapsed {
+            if cursor == Some(row_index) {
+                selected = Some(start..line_to_row.len());
+            }
+            row_index += 1;
+        }
+
+        for (pane, git) in &group.panes {
+            // An expanded group only needs the status filter. Looking up its
+            // fold state per pane would rescan every path in a non-Git group.
+            let visible = if collapsed {
+                state.pane_visible_in_repo(group, pane)
+            } else {
+                state.global.status_filter.matches(&pane.status)
+            };
+            if !visible {
+                continue;
+            }
+            let start = line_to_row.len();
+            let is_selected = cursor == Some(row_index);
+            let progress = state.pane_task_progress(&pane.pane_id);
+            if is_selected {
+                expanded_prompt = row::expanded_prompt(pane, width);
+            }
+            let expanded = is_selected.then_some(expanded_prompt.as_slice());
+            let height = row::logical_lines(pane, progress, width, expanded).count();
+            rows.push((start, Row::Pane(pane, git)));
+            line_to_row.resize(start + height, Some(row_index));
+            if is_selected {
+                selected = Some(start..line_to_row.len());
+            }
+            row_index += 1;
+        }
+    }
+
+    RowPlan {
+        state,
+        width,
+        rows,
+        line_to_row,
+        repo_fold_lines,
+        selected,
+        expanded_prompt,
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct CollectedRows {
@@ -17,20 +111,83 @@ pub(super) struct CollectedRows {
     pub pending_remove: Vec<(usize, u16, String)>,
 }
 
-pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
-    let width = width as usize;
-    let theme = &state.theme;
+impl RowPlan<'_> {
+    pub(super) fn render(self, viewport: Range<usize>) -> CollectedRows {
+        let state = self.state;
+        let total = self.line_to_row.len();
+        let mut collected = CollectedRows {
+            line_to_row: self.line_to_row,
+            repo_fold_lines: self.repo_fold_lines,
+            ..CollectedRows::default()
+        };
+        if viewport.is_empty() || viewport.start >= total {
+            return collected;
+        }
+        // The first visible line can be in the middle of a multi-line pane.
+        let first = self
+            .rows
+            .partition_point(|(start, _)| *start <= viewport.start)
+            - 1;
+        let width = self.width;
+        collected
+            .lines
+            .reserve(viewport.len().min(total - viewport.start));
+        for &(start, ref row) in &self.rows[first..] {
+            if start >= viewport.end {
+                break;
+            }
+            let selected = self.selected.as_ref().is_some_and(|s| s.start == start);
+            let (pane, git_info) = match *row {
+                Row::Header(group, folded) => {
+                    collected.header(state, group, folded, selected, start, width);
+                    continue;
+                }
+                Row::Pane(pane, git) => (pane, git),
+            };
 
-    let mut collected = CollectedRows::default();
-    let mut row_index: usize = 0;
+            let pane_state = state.pane_state(&pane.pane_id);
+            let visible = viewport.start.saturating_sub(start)..viewport.end - start;
+            row::PaneRow {
+                pane,
+                git_info,
+                ports: pane_state.map(|s| s.ports.as_slice()),
+                task_progress: pane_state.and_then(|s| s.task_progress.as_ref()),
+                selected_prompt: selected.then_some(self.expanded_prompt.as_slice()),
+                active: state.focus_state.focused_pane_id.as_ref() == Some(&pane.pane_id),
+                width,
+                icons: &state.icons,
+                theme: &state.theme,
+                now: state.now,
+            }
+            .render(visible, &mut collected.lines);
 
-    for group in state.ordered_visible_repo_groups() {
-        let filtered_panes: Vec<_> = group
-            .panes
-            .iter()
-            .filter(|(pane, _)| state.pane_visible_in_repo(group, pane))
-            .collect();
+            // Only a visible status row owns a remove target.
+            if start >= viewport.start
+                && pane.sidebar_spawned
+                && git_info.is_worktree
+                && let Some(x) =
+                    row::sidebar_remove_marker_col(git_info, true, width.saturating_sub(2))
+            {
+                collected
+                    .pending_remove
+                    .push((start, x, pane.pane_id.clone()));
+            }
+        }
+        collected
+    }
+}
 
+impl CollectedRows {
+    fn header(
+        &mut self,
+        state: &AppState,
+        group: &RepoGroup,
+        idle_count: usize,
+        header_selected: bool,
+        start: usize,
+        width: usize,
+    ) {
+        let theme = &state.theme;
         let group_has_focused_pane = state
             .focus_state
             .focused_pane_id
@@ -41,17 +198,6 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
         // right-aligned on the same row. Only rendered when the group
         // has a resolved repo_root — panes outside a git repo get a
         // plain title.
-        let idle_count = state.repo_idle_count(group);
-        let header_selectable = idle_count > 0 && state.repo_idle_collapsed(group.id());
-        if idle_count > 0 {
-            collected
-                .repo_fold_lines
-                .push((collected.lines.len(), group.id().to_string()));
-        }
-        let header_selected = header_selectable
-            && state.focus_state.sidebar_focused
-            && state.focus_state.focus == Focus::Panes
-            && row_index == state.global.selected_pane_row;
         let title = &group.name;
         let title_color = if group_has_focused_pane {
             theme.accent
@@ -61,8 +207,8 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
         let repo_root = group
             .panes
             .iter()
-            .find_map(|(_, git)| git.repo_root.clone());
-        let suffix = if header_selectable && state.repo_idle_collapsed(group.id()) {
+            .find_map(|(_, git)| git.repo_root.as_ref());
+        let suffix = if idle_count > 0 {
             format!(
                 " ▸ {} {idle_count}",
                 state.icons.status_icon(&crate::tmux::PaneStatus::Idle)
@@ -84,19 +230,18 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
         } else {
             Style::default().fg(title_color)
         };
-        let mut spans = vec![Span::styled(title.clone(), title_style)];
+        let mut spans = vec![Span::styled(title, title_style)];
         // A complete fold count is more useful than a clipped arrow/number.
         if display_width(&suffix) + button_reserve <= width {
-            spans.push(Span::styled(suffix.clone(), title_style));
+            spans.push(Span::styled(suffix, title_style));
         }
         let used = spans
             .iter()
             .map(|span| display_width(&span.content))
             .sum::<usize>();
-        if let Some(ref root) = repo_root {
-            collected
-                .pending_spawn
-                .push((collected.lines.len(), group.name.clone(), root.clone()));
+        if let Some(root) = repo_root {
+            self.pending_spawn
+                .push((start, group.name.clone(), root.clone()));
             spans.push(Span::styled(
                 " ".repeat(width.saturating_sub(used + button_width)),
                 title_style,
@@ -115,59 +260,8 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
                 title_style,
             ));
         }
-        collected.lines.push(Line::from(spans));
-        collected
-            .line_to_row
-            .push(header_selectable.then_some(row_index));
-        if header_selectable {
-            row_index += 1;
-        }
-
-        for (pane, git_info) in filtered_panes.iter() {
-            let is_selected = state.focus_state.sidebar_focused
-                && state.focus_state.focus == Focus::Panes
-                && row_index == state.global.selected_pane_row;
-
-            let is_active = state.focus_state.focused_pane_id.as_ref() == Some(&pane.pane_id);
-
-            let pane_state = state.pane_state(&pane.pane_id);
-            let ports = pane_state.map(|s| s.ports.as_slice());
-            let task_progress = pane_state.and_then(|s| s.task_progress.as_ref());
-            let status_line_idx = collected.lines.len();
-            let pane_lines = row::render_pane_lines_with_ports(
-                pane,
-                git_info,
-                ports,
-                task_progress,
-                is_selected,
-                is_active,
-                width,
-                &state.icons,
-                theme,
-                state.now,
-            );
-            let pane_line_count = pane_lines.len();
-            collected.lines.extend(pane_lines);
-            for _ in 0..pane_line_count {
-                collected.line_to_row.push(Some(row_index));
-            }
-
-            // The remove affordance is pinned to the status row's right edge.
-            if pane.sidebar_spawned
-                && git_info.is_worktree
-                && let Some(x) =
-                    row::sidebar_remove_marker_col(git_info, true, width.saturating_sub(2))
-            {
-                collected
-                    .pending_remove
-                    .push((status_line_idx, x, pane.pane_id.clone()));
-            }
-
-            row_index += 1;
-        }
+        self.lines.push(Line::from(spans));
     }
-
-    collected
 }
 
 #[cfg(test)]
@@ -176,6 +270,10 @@ mod tests {
     use crate::group::{PaneGitInfo, RepoGroup};
     use crate::state::{AppState, StatusFilter};
     use crate::tmux::{PaneInfo, PaneStatus};
+
+    fn collect(state: &AppState, width: u16) -> CollectedRows {
+        measure(state, width, Vec::new()).render(0..usize::MAX)
+    }
 
     fn make_pane(id: &str, status: PaneStatus) -> PaneInfo {
         PaneInfo {

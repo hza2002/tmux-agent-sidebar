@@ -4,21 +4,17 @@ use ratatui::{
 };
 
 use super::ctx::RowCtx;
-use crate::tmux::PaneStatus;
+use crate::event::BackgroundTask;
+use crate::tmux::{PaneInfo, PaneStatus};
 use crate::ui::text::{
     display_width, truncate_to_width, wait_reason_label, wrap_text, wrap_text_char,
 };
 
 pub(super) fn task_progress_row(
-    task_progress: Option<&crate::activity::TaskProgress>,
+    progress: &crate::activity::TaskProgress,
     ctx: &RowCtx,
-) -> Option<Line<'static>> {
+) -> Line<'static> {
     use crate::activity::TaskStatus;
-    let progress = task_progress?;
-    if progress.is_empty() {
-        return None;
-    }
-
     let mut icons = String::with_capacity(progress.tasks.len() * 3);
     for (_, status) in &progress.tasks {
         let ch = match status {
@@ -36,89 +32,75 @@ pub(super) fn task_progress_row(
     );
     let summary_dw = display_width(&summary);
     let task_color = ctx.theme.task_progress;
-    Some(ctx.row_line(
+    ctx.row_line(
         vec![Span::styled(
             summary,
             ctx.apply_bg(Style::default().fg(task_color)),
         )],
         summary_dw,
-    ))
+    )
 }
 
-pub(super) fn subagent_rows(subagents: &[String], ctx: &RowCtx) -> Vec<Line<'static>> {
-    if subagents.is_empty() {
-        return Vec::new();
-    }
+pub(super) fn subagent_row(subagents: &[String], i: usize, ctx: &RowCtx) -> Line<'static> {
+    let sa = &subagents[i];
     let theme = ctx.theme;
     let subagent_color = theme.subagent;
     let tree_color = theme.text_muted;
     let last_idx = subagents.len() - 1;
-    let mut out = Vec::with_capacity(subagents.len());
-    for (i, sa) in subagents.iter().enumerate() {
-        let connector = if i == last_idx { "└ " } else { "├ " };
-        let numbered = if sa.contains('#') {
-            sa.clone()
-        } else {
-            format!("{} #{}", sa, i + 1)
-        };
-        let prefix = format!("  {}", connector);
-        let prefix_dw = display_width(&prefix);
-        let max_sa_w = ctx.inner_width.saturating_sub(prefix_dw);
-        let truncated_sa = truncate_to_width(&numbered, max_sa_w);
-        let text_dw = prefix_dw + display_width(&truncated_sa);
-        out.push(ctx.row_line(
-            vec![
-                Span::styled(prefix, ctx.apply_bg(Style::default().fg(tree_color))),
-                Span::styled(
-                    truncated_sa,
-                    ctx.apply_bg(Style::default().fg(subagent_color)),
-                ),
-            ],
-            text_dw,
-        ));
-    }
-    out
+
+    let connector = if i == last_idx { "└ " } else { "├ " };
+    let numbered = if sa.contains('#') {
+        sa.clone()
+    } else {
+        format!("{} #{}", sa, i + 1)
+    };
+    let prefix = format!("  {}", connector);
+    let prefix_dw = display_width(&prefix);
+    let max_sa_w = ctx.inner_width.saturating_sub(prefix_dw);
+    let truncated_sa = truncate_to_width(&numbered, max_sa_w);
+    let text_dw = prefix_dw + display_width(&truncated_sa);
+    ctx.row_line(
+        vec![
+            Span::styled(prefix, ctx.apply_bg(Style::default().fg(tree_color))),
+            Span::styled(
+                truncated_sa,
+                ctx.apply_bg(Style::default().fg(subagent_color)),
+            ),
+        ],
+        text_dw,
+    )
 }
 
-pub(super) fn background_task_rows(
-    tasks: &[crate::event::BackgroundTask],
-    ctx: &RowCtx,
-) -> Vec<Line<'static>> {
-    tasks
-        .iter()
-        .filter(|task| task.kind != "subagent")
-        .map(|task| {
-            let label = if task.label.is_empty() {
-                task.kind.clone()
-            } else {
-                format!("{} · {}", task.kind, task.label)
-            };
-            let text = truncate_to_width(&format!("  ↳ {label}"), ctx.inner_width);
-            let width = display_width(&text);
-            ctx.row_line(
-                vec![Span::styled(
-                    text,
-                    ctx.apply_bg(Style::default().fg(ctx.theme.status_background)),
-                )],
-                width,
-            )
-        })
-        .collect()
+pub(super) fn background_task_row(task: &BackgroundTask, ctx: &RowCtx) -> Line<'static> {
+    let label = if task.label.is_empty() {
+        task.kind.clone()
+    } else {
+        format!("{} · {}", task.kind, task.label)
+    };
+    let text = truncate_to_width(&format!("  ↳ {label}"), ctx.inner_width);
+    let width = display_width(&text);
+    ctx.row_line(
+        vec![Span::styled(
+            text,
+            ctx.apply_bg(Style::default().fg(ctx.theme.status_background)),
+        )],
+        width,
+    )
+}
+
+pub(super) fn shows_wait_reason(wait_reason: &str) -> bool {
+    !wait_reason.is_empty()
+        && !matches!(
+            wait_reason,
+            crate::tmux::WAIT_REASON_RESPONSE_READY | crate::tmux::WAIT_REASON_RESPONSE_REVIEWING
+        )
 }
 
 pub(super) fn wait_reason_row(
     wait_reason: &str,
     status: &PaneStatus,
     ctx: &RowCtx,
-) -> Option<Line<'static>> {
-    if wait_reason.is_empty()
-        || matches!(
-            wait_reason,
-            crate::tmux::WAIT_REASON_RESPONSE_READY | crate::tmux::WAIT_REASON_RESPONSE_REVIEWING
-        )
-    {
-        return None;
-    }
+) -> Line<'static> {
     let reason = wait_reason_label(wait_reason);
     let text = format!("  {}", reason);
     let text_dw = display_width(&text);
@@ -127,13 +109,13 @@ pub(super) fn wait_reason_row(
     } else {
         ctx.theme.wait_reason
     };
-    Some(ctx.row_line(
+    ctx.row_line(
         vec![Span::styled(
             text,
             ctx.apply_bg(Style::default().fg(reason_color)),
         )],
         text_dw,
-    ))
+    )
 }
 
 pub(super) fn background_hint_row(ctx: &RowCtx, cmd: &str) -> Line<'static> {
@@ -151,56 +133,38 @@ pub(super) fn background_hint_row(ctx: &RowCtx, cmd: &str) -> Line<'static> {
     )
 }
 
-pub(super) fn prompt_rows(
-    pane: &crate::tmux::PaneInfo,
-    ctx: &RowCtx,
-    expanded: bool,
-) -> Vec<Line<'static>> {
-    let theme = ctx.theme;
-    let has_title = !pane.session_name.is_empty();
-    let text = if has_title {
-        &pane.session_name
+pub(super) fn wrap_prompt(pane: &PaneInfo, width: usize, max_lines: usize) -> Vec<String> {
+    if !pane.session_name.is_empty() {
+        wrap_text_char(&pane.session_name, width, max_lines)
+    } else if pane.prompt_is_response {
+        wrap_text_char(&pane.prompt, width, max_lines)
     } else {
-        &pane.prompt
-    };
-    let is_response = !has_title && pane.prompt_is_response;
+        wrap_text(&pane.prompt, width, max_lines)
+    }
+}
+
+pub(super) fn prompt_row(pane: &PaneInfo, ctx: &RowCtx, index: usize, text: &str) -> Line<'static> {
+    let theme = ctx.theme;
     let prompt_color = if ctx.active {
         theme.text_active
     } else {
         theme.text_inactive
     };
-    let wrap_width = ctx.inner_width.saturating_sub(2);
-    let max_lines = if expanded { 3 } else { 1 };
-    let wrapped = if has_title || is_response {
-        wrap_text_char(text, wrap_width, max_lines)
+    let style = ctx.apply_bg(Style::default().fg(prompt_color));
+    if pane.session_name.is_empty() && pane.prompt_is_response && index == 0 {
+        ctx.row_line(
+            vec![
+                Span::styled(
+                    "› ",
+                    ctx.apply_bg(Style::default().fg(theme.response_arrow)),
+                ),
+                Span::styled(text.to_owned(), style),
+            ],
+            2 + display_width(text),
+        )
     } else {
-        wrap_text(text, wrap_width, max_lines)
-    };
-
-    let mut out = Vec::with_capacity(wrapped.len());
-    for (li, wl) in wrapped.iter().enumerate() {
-        if is_response && li == 0 {
-            let arrow_color = theme.response_arrow;
-            let text_dw = 2 + display_width(wl); // "› " width
-            out.push(ctx.row_line(
-                vec![
-                    Span::styled("› ", ctx.apply_bg(Style::default().fg(arrow_color))),
-                    Span::styled(wl.clone(), ctx.apply_bg(Style::default().fg(prompt_color))),
-                ],
-                text_dw,
-            ));
-        } else {
-            let indent = "  ";
-            let text = format!("{}{}", indent, wl);
-            let text_dw = display_width(&text);
-            out.push(ctx.row_line(
-                vec![Span::styled(
-                    text,
-                    ctx.apply_bg(Style::default().fg(prompt_color)),
-                )],
-                text_dw,
-            ));
-        }
+        let text = format!("  {text}");
+        let width = display_width(&text);
+        ctx.row_line(vec![Span::styled(text, style)], width)
     }
-    out
 }

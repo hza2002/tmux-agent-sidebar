@@ -202,6 +202,115 @@ fn test_agents_auto_scroll_up_shows_group_header() {
     ");
 }
 
+#[test]
+fn clipped_details_keep_absolute_rows_and_screen_targets() {
+    use ratatui::layout::Rect;
+    use tmux_agent_sidebar::activity::{TaskProgress, TaskStatus};
+    use tmux_agent_sidebar::event::BackgroundTask;
+
+    let mut active = make_pane(AgentType::Claude, PaneStatus::Waiting);
+    active.sidebar_spawned = true;
+    active.subagents = vec!["Review".into(), "Explore".into()];
+    active.background_tasks = ["subagent", "shell"]
+        .map(|kind| BackgroundTask {
+            id: kind.into(),
+            kind: kind.into(),
+            label: "cargo test".into(),
+        })
+        .into();
+    active.wait_reason = "permission_prompt".into();
+    active.bg_shell_cmd = Some("cargo watch".into());
+    active.prompt = "状态 e\u{301} 🦀".into();
+    let mut idle = make_pane(AgentType::Codex, PaneStatus::Idle);
+    idle.pane_id = "%2".into();
+    let mut selected = make_pane(AgentType::Codex, PaneStatus::Running);
+    selected.pane_id = "%3".into();
+    selected.sidebar_spawned = true;
+    selected.session_name = "修复渲染问题并检查选中项的换行和点击位置".into();
+
+    let mut state = make_state();
+    state.bottom_panel_height = 0;
+    state.global.idle_collapsed = true;
+    state.repo_groups = vec![
+        make_repo_group("alpha", vec![active]),
+        make_repo_group("beta", vec![idle, selected]),
+    ];
+    for group in &mut state.repo_groups {
+        for (_, git) in &mut group.panes {
+            git.repo_root = Some(format!("/{}", group.name));
+            git.branch = Some("工作区".into());
+            git.is_worktree = true;
+        }
+    }
+    state.set_pane_task_progress(
+        "%1",
+        Some(TaskProgress {
+            tasks: vec![("review".into(), TaskStatus::InProgress)],
+        }),
+    );
+    state.rebuild_row_targets();
+    select_pane(&mut state, "%3");
+
+    let bottom = render_to_string(&mut state, 22, 9);
+    assert_eq!(state.scrolls.panes.offset, 6);
+    assert_eq!(state.scrolls.panes.total_lines, 14);
+    assert_eq!(
+        state.layout.line_to_row,
+        [
+            vec![None],
+            vec![Some(0); 8],
+            vec![Some(1)],
+            vec![Some(2); 4]
+        ]
+        .concat()
+    );
+    assert_eq!(state.layout.repo_fold_lines, [(9, "/beta".into())]);
+    let spawn = &state.layout.repo_spawn_targets;
+    assert_eq!(spawn.len(), 1);
+    assert_eq!(spawn[0].repo_root, "/beta");
+    assert_eq!(spawn[0].rect, Rect::new(21, 4, 1, 1));
+    let remove = &state.layout.spawn_remove_targets;
+    assert_eq!(remove.len(), 1);
+    assert_eq!(remove[0].pane_id, "%3");
+    assert_eq!(remove[0].rect, Rect::new(19, 5, 3, 1));
+
+    // With focus elsewhere the selected title collapses and manual scrolling wins.
+    state.focus_state.sidebar_focused = false;
+    state.scrolls.panes.offset = 3;
+    let middle = render_to_string(&mut state, 22, 6);
+    assert_eq!(state.scrolls.panes.offset, 3);
+    assert_eq!(state.scrolls.panes.total_lines, 12);
+    assert!(state.layout.repo_spawn_targets.is_empty());
+    assert!(state.layout.spawn_remove_targets.is_empty());
+    let narrow = render_to_string(&mut state, 4, 6);
+    assert_eq!(state.scrolls.panes.total_lines, 10);
+    insta::assert_snapshot!(format!("{bottom}\n---\n{middle}\n---\n{narrow}"), @"
+       3   1   0   — ▾
+    ┃   permission require
+    ┃   $ cargo watch
+    ┃   状 态  é 🦀
+    beta ▸  1           +
+       codex   + 工 作 区  ×
+        修 复 渲 染 问 题 并 检 查
+        选 中 项 的 换 行 和 点 击
+        位 置
+    ---
+       3   1   0   — ▾
+    ┃   ├ Review #1
+    ┃   └ Explore #2
+    ┃   ↳ shell · cargo t…
+    ┃   permission require
+    ┃   $ cargo watch
+    ---
+      —
+    ┃
+    ┃
+    ┃  …
+    ┃
+    ┃
+    ");
+}
+
 // ─── Repo popup rendering ───────────────────────────────────────────
 
 #[test]
@@ -345,4 +454,20 @@ fn repo_popup_highlights_selected_entry_with_background() {
     │[fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945] [fg:#504945]│[fg:#504945]
     ╰[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]─[fg:#504945]╯[fg:#504945]
     ");
+}
+
+#[test]
+fn tall_pane_keeps_subagent_numbers_when_scrolled_to_the_end() {
+    let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
+    pane.subagents = vec!["Review".into(); 1_000];
+    let mut state = make_state_with_groups(vec![make_repo_group("project", vec![pane])]);
+    state.bottom_panel_height = 0;
+    insta::assert_snapshot!(render_to_string(&mut state, 24, 4), @"
+       1   1   0     — ▾
+    ┃   ├ Review #998
+    ┃   ├ Review #999
+    ┃   └ Review #1000
+    ");
+    assert_eq!(state.scrolls.panes.offset, 999);
+    assert_eq!(state.layout.line_to_row.len(), 1_002);
 }

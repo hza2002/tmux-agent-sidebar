@@ -13,7 +13,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 
-use crate::state::{AppState, Focus, PopupState, SpawnField};
+use crate::state::{AppState, PopupState, SpawnField};
 
 pub(super) const SPAWN_BUTTON: &str = "+";
 
@@ -572,44 +572,21 @@ fn render_header_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
     frame.render_widget(Paragraph::new(vec![line]), area);
 }
 
-fn compute_scroll_offset(state: &mut AppState, total_lines: usize, visible_height: u16) -> usize {
-    state.scrolls.panes.total_lines = total_lines;
-    state.scrolls.panes.visible_height = visible_height as usize;
-
-    // Auto-scroll to keep selected agent visible
-    if state.focus_state.sidebar_focused && state.focus_state.focus == Focus::Panes {
-        let mut first_line: Option<usize> = None;
-        let mut last_line: Option<usize> = None;
-        for (i, mapping) in state.layout.line_to_row.iter().enumerate() {
-            if *mapping == Some(state.global.selected_pane_row) {
-                if first_line.is_none() {
-                    first_line = Some(i);
-                }
-                last_line = Some(i);
-            }
-        }
-        if let (Some(first), Some(last)) = (first_line, last_line) {
-            let visible_h = visible_height as usize;
-            let offset = state.scrolls.panes.offset;
-            if first < offset {
-                state.scrolls.panes.offset = first.saturating_sub(1);
-            } else if last >= offset + visible_h {
-                state.scrolls.panes.offset = (last + 1).saturating_sub(visible_h);
-            }
-        }
+fn compute_scroll_offset(
+    offset: usize,
+    selected: Option<&std::ops::Range<usize>>,
+    visible_height: usize,
+) -> usize {
+    let Some(lines) = selected else {
+        return offset;
+    };
+    if lines.start < offset {
+        lines.start.saturating_sub(1)
+    } else if lines.end > offset.saturating_add(visible_height) {
+        lines.end.saturating_sub(visible_height)
+    } else {
+        offset
     }
-
-    state.scrolls.panes.offset
-}
-
-fn render_pane_rows(
-    frame: &mut Frame,
-    lines: Vec<Line<'static>>,
-    scroll_offset: usize,
-    list_area: Rect,
-) {
-    let paragraph = Paragraph::new(lines).scroll((scroll_offset as u16, 0));
-    frame.render_widget(paragraph, list_area);
 }
 
 fn render_flash_banner_into(frame: &mut Frame, state: &mut AppState, area: Rect) {
@@ -680,19 +657,15 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
     // non-empty while one is showing.
     let quota_empty = state.quota.subscription_count() == 0 && state.quota.failure_count() == 0;
 
-    let row_collector::CollectedRows {
-        lines,
-        line_to_row,
-        repo_fold_lines,
-        pending_spawn,
-        pending_remove,
-    } = row_collector::collect(state, area.width);
+    let line_to_row = std::mem::take(&mut state.layout.line_to_row);
+    let plan = row_collector::measure(state, area.width, line_to_row);
+    let total_lines = plan.line_to_row.len();
 
     // Usage consumes only spare list rows. Keep subscription quota pinned.
     let available = PaneLayout::compute(area)
         .list_area
         .height
-        .saturating_sub(lines.len() as u16);
+        .saturating_sub(total_lines as u16);
     let chosen = if !quota_enabled {
         quota::QuotaLevel::Hidden
     } else {
@@ -726,7 +699,7 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
     };
     let mut layout = PaneLayout::compute_with_filler(
         area,
-        lines.len(),
+        total_lines,
         quota_full,
         quota_compact,
         (activity_wish, git_wish),
@@ -737,11 +710,28 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
     if state.usage.received {
         layout.quota_level = chosen;
     }
-    render_header_into(frame, state, layout.header_area);
+    let visible_height = usize::from(layout.scroll_visible_height());
+    let scroll_offset = compute_scroll_offset(
+        state.scrolls.panes.offset,
+        plan.selected.as_ref(),
+        visible_height,
+    );
+    // Preserve the original paint and hit-test area. Pinned blocks are drawn
+    // over the list afterwards and only reduce the auto-scroll height.
+    let end = scroll_offset.saturating_add(usize::from(layout.list_area.height));
+    let row_collector::CollectedRows {
+        lines,
+        line_to_row,
+        repo_fold_lines,
+        pending_spawn,
+        pending_remove,
+    } = plan.render(scroll_offset..end);
     state.layout.line_to_row = line_to_row;
     state.layout.repo_fold_lines = repo_fold_lines;
-    let visible_height = layout.scroll_visible_height();
-    let scroll_offset = compute_scroll_offset(state, lines.len(), visible_height);
+    state.scrolls.panes.total_lines = total_lines;
+    state.scrolls.panes.visible_height = visible_height;
+    state.scrolls.panes.offset = scroll_offset;
+    render_header_into(frame, state, layout.header_area);
     click_targets::materialize(
         state,
         pending_spawn,
@@ -749,7 +739,7 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
         scroll_offset,
         layout.list_area,
     );
-    render_pane_rows(frame, lines, scroll_offset, layout.list_area);
+    frame.render_widget(Paragraph::new(lines), layout.list_area);
 
     let quota_rows = quota::render(frame, state, layout.list_area, layout.quota_level);
     state.layout.quota_block_rows = quota_rows.as_ref().map(|rows| rows.block);

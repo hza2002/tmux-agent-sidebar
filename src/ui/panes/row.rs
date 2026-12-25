@@ -1,5 +1,11 @@
+use std::ops::Range;
+
 use ratatui::{style::Style, text::Line};
 
+use crate::activity::TaskProgress;
+use crate::event::BackgroundTask;
+use crate::group::PaneGitInfo;
+use crate::tmux::PaneInfo;
 use crate::ui::colors::ColorTheme;
 use crate::ui::icons::StatusIcons;
 
@@ -8,68 +14,127 @@ mod branch;
 mod ctx;
 mod status;
 
-use body::{
-    background_hint_row, background_task_rows, prompt_rows, subagent_rows, task_progress_row,
-    wait_reason_row,
-};
 use ctx::{ACTIVE_MARKER, RowCtx};
 use status::status_row;
 
 pub(super) use branch::sidebar_remove_marker_col;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_pane_lines_with_ports(
-    pane: &crate::tmux::PaneInfo,
-    git_info: &crate::group::PaneGitInfo,
-    ports: Option<&[u16]>,
-    task_progress: Option<&crate::activity::TaskProgress>,
-    selected: bool,
-    active: bool,
+// The marker, space and prompt indent each consume fixed columns.
+const PROMPT_INSET: usize = 4;
+
+pub(super) fn expanded_prompt(pane: &PaneInfo, width: usize) -> Vec<String> {
+    body::wrap_prompt(pane, width.saturating_sub(PROMPT_INSET), 3)
+}
+
+pub(super) enum PaneLine<'a> {
+    Status,
+    Progress(&'a TaskProgress),
+    Subagent(usize),
+    Background(&'a BackgroundTask),
+    WaitReason,
+    Shell(&'a str),
+    Prompt(usize),
+}
+
+/// Measurement counts the same logical lines that drawing clips before
+/// formatting. Only the selected prompt needs wrapping to determine height.
+pub(super) fn logical_lines<'a>(
+    pane: &'a PaneInfo,
+    progress: Option<&'a TaskProgress>,
     width: usize,
-    icons: &StatusIcons,
-    theme: &ColorTheme,
-    now: u64,
-) -> Vec<Line<'static>> {
-    // The left marker `┃` spans every rendered line of the pane currently
-    // focused in tmux (`active`). The sidebar cursor position (`selected`)
-    // remains a separate, status-row background highlight.
-    let detail_ctx = RowCtx {
-        marker_char: if active { ACTIVE_MARKER } else { " " },
-        marker_style: if active {
-            Style::default().fg(theme.accent)
-        } else {
-            Style::default()
-        },
-        inner_width: width.saturating_sub(2),
-        theme,
-        bg: None,
-        active,
+    expanded: Option<&[String]>,
+) -> impl Iterator<Item = PaneLine<'a>> {
+    let prompt_lines = match expanded {
+        Some(lines) => lines.len(),
+        None => usize::from(
+            width > PROMPT_INSET && (!pane.session_name.is_empty() || !pane.prompt.is_empty()),
+        ),
     };
+    std::iter::once(PaneLine::Status)
+        .chain(progress.filter(|p| !p.is_empty()).map(PaneLine::Progress))
+        .chain((0..pane.subagents.len()).map(PaneLine::Subagent))
+        .chain(
+            pane.background_tasks
+                .iter()
+                .filter(|task| task.kind != "subagent")
+                .map(PaneLine::Background),
+        )
+        .chain(body::shows_wait_reason(&pane.wait_reason).then_some(PaneLine::WaitReason))
+        .chain(pane.bg_shell_cmd.as_deref().map(PaneLine::Shell))
+        .chain((0..prompt_lines).map(PaneLine::Prompt))
+}
 
-    let mut marker_ctx = RowCtx {
-        bg: selected.then_some(theme.selection_bg),
-        ..detail_ctx
-    };
-    marker_ctx.marker_style = marker_ctx.apply_bg(detail_ctx.marker_style);
+pub(super) struct PaneRow<'a> {
+    pub pane: &'a PaneInfo,
+    pub git_info: &'a PaneGitInfo,
+    pub ports: Option<&'a [u16]>,
+    pub task_progress: Option<&'a TaskProgress>,
+    /// The selected pane carries its pre-wrapped prompt, even when empty.
+    pub selected_prompt: Option<&'a [String]>,
+    pub active: bool,
+    pub width: usize,
+    pub icons: &'a StatusIcons,
+    pub theme: &'a ColorTheme,
+    pub now: u64,
+}
 
-    let mut out: Vec<Line<'static>> = Vec::with_capacity(8);
-    out.push(status_row(pane, git_info, ports, &marker_ctx, icons, now));
-    let ctx = &detail_ctx;
-    if let Some(line) = task_progress_row(task_progress, ctx) {
-        out.push(line);
+impl PaneRow<'_> {
+    pub(super) fn render(&self, visible: Range<usize>, out: &mut Vec<Line<'static>>) {
+        let pane = self.pane;
+        let theme = self.theme;
+        let active = self.active;
+        // The active marker spans the pane, the cursor background only the status.
+        let ctx = RowCtx {
+            marker_char: if active { ACTIVE_MARKER } else { " " },
+            marker_style: if active {
+                Style::default().fg(theme.accent)
+            } else {
+                Style::default()
+            },
+            inner_width: self.width.saturating_sub(2),
+            theme,
+            bg: None,
+            active,
+        };
+        let lines = logical_lines(pane, self.task_progress, self.width, self.selected_prompt);
+        for line in lines.skip(visible.start).take(visible.len()) {
+            out.push(match line {
+                PaneLine::Status => {
+                    let mut marker_ctx = RowCtx {
+                        bg: self.selected_prompt.is_some().then_some(theme.selection_bg),
+                        ..ctx
+                    };
+                    marker_ctx.marker_style = marker_ctx.apply_bg(ctx.marker_style);
+                    status_row(
+                        pane,
+                        self.git_info,
+                        self.ports,
+                        &marker_ctx,
+                        self.icons,
+                        self.now,
+                    )
+                }
+                PaneLine::Progress(progress) => body::task_progress_row(progress, &ctx),
+                PaneLine::Subagent(i) => body::subagent_row(&pane.subagents, i, &ctx),
+                PaneLine::Background(task) => body::background_task_row(task, &ctx),
+                PaneLine::WaitReason => {
+                    body::wait_reason_row(&pane.wait_reason, &pane.status, &ctx)
+                }
+                PaneLine::Shell(cmd) => body::background_hint_row(&ctx, cmd),
+                PaneLine::Prompt(i) => {
+                    let compact;
+                    let text = if let Some(lines) = self.selected_prompt {
+                        &lines[i]
+                    } else {
+                        compact =
+                            body::wrap_prompt(pane, self.width.saturating_sub(PROMPT_INSET), 1);
+                        &compact[0]
+                    };
+                    body::prompt_row(pane, &ctx, i, text)
+                }
+            });
+        }
     }
-    out.extend(subagent_rows(&pane.subagents, ctx));
-    out.extend(background_task_rows(&pane.background_tasks, ctx));
-    if let Some(line) = wait_reason_row(&pane.wait_reason, &pane.status, ctx) {
-        out.push(line);
-    }
-    if let Some(cmd) = pane.bg_shell_cmd.as_deref() {
-        out.push(background_hint_row(ctx, cmd));
-    }
-    if !pane.session_name.is_empty() || !pane.prompt.is_empty() {
-        out.extend(prompt_rows(pane, ctx, selected));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -80,6 +145,37 @@ mod tests {
     use crate::ui::icons::StatusIcons;
     use crate::ui::text::display_width;
     use ratatui::style::Modifier;
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pane_lines_with_ports(
+        pane: &PaneInfo,
+        git_info: &PaneGitInfo,
+        ports: Option<&[u16]>,
+        task_progress: Option<&TaskProgress>,
+        selected: bool,
+        active: bool,
+        width: usize,
+        icons: &StatusIcons,
+        theme: &ColorTheme,
+        now: u64,
+    ) -> Vec<Line<'static>> {
+        let expanded = selected.then(|| expanded_prompt(pane, width));
+        let mut out = Vec::new();
+        PaneRow {
+            pane,
+            git_info,
+            ports,
+            task_progress,
+            selected_prompt: expanded.as_deref(),
+            active,
+            width,
+            icons,
+            theme,
+            now,
+        }
+        .render(0..usize::MAX, &mut out);
+        out
+    }
 
     fn pane_lines(
         pane: &PaneInfo,
@@ -933,8 +1029,7 @@ mod tests {
     fn wait_reason_row_uses_error_color_when_status_is_error() {
         let theme = ColorTheme::default();
         let ctx = test_ctx(&theme, 40, false);
-        let line = wait_reason_row("permission_prompt", &PaneStatus::Error, &ctx)
-            .expect("should render reason line");
+        let line = body::wait_reason_row("permission_prompt", &PaneStatus::Error, &ctx);
         let text_span = line
             .spans
             .iter()
@@ -945,25 +1040,14 @@ mod tests {
 
     #[test]
     fn wait_reason_row_hides_internal_response_lifecycle() {
-        let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 40, false);
-
-        assert!(
-            wait_reason_row(
-                crate::tmux::WAIT_REASON_RESPONSE_READY,
-                &PaneStatus::Waiting,
-                &ctx
-            )
-            .is_none()
-        );
-        assert!(
-            wait_reason_row(
-                crate::tmux::WAIT_REASON_RESPONSE_REVIEWING,
-                &PaneStatus::Waiting,
-                &ctx
-            )
-            .is_none()
-        );
+        for reason in [
+            crate::tmux::WAIT_REASON_RESPONSE_READY,
+            crate::tmux::WAIT_REASON_RESPONSE_REVIEWING,
+        ] {
+            let mut p = pane(PermissionMode::Default, PaneStatus::Waiting, "");
+            p.wait_reason = reason.into();
+            assert_eq!(pane_lines(&p, false, 40, &ColorTheme::default()).len(), 1);
+        }
     }
 
     #[test]
@@ -1078,19 +1162,19 @@ mod tests {
     #[test]
     fn prompt_rows_indents_continuation_lines() {
         let theme = ColorTheme::default();
-        let ctx = test_ctx(&theme, 20, false);
         let mut p = pane(
             PermissionMode::Default,
             PaneStatus::Running,
             "aaaa bbbb cccc dddd eeee",
         );
         p.prompt_is_response = false;
-        let lines = prompt_rows(&p, &ctx, true);
+        let lines = pane_lines(&p, true, 22, &theme);
+        let lines = &lines[1..];
         assert!(
             lines.len() >= 2,
             "expected prompt to wrap across multiple lines"
         );
-        for line in &lines {
+        for line in lines {
             let text = line_text(line);
             // Each line starts with marker(1) + space(1) + indent(2) = "    " for non-selected.
             assert!(
