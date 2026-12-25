@@ -687,6 +687,82 @@ impl Drop for SidebarWidthFixture {
 }
 
 #[test]
+#[ignore = "requires local tmux"]
+fn sidebar_swap_keeps_focus_and_zoom_in_the_original_window_after_join_pane() {
+    let fixture = SidebarWidthFixture::new();
+    let root = fixture.root.path();
+    stdout(root, &["set-hook", "-gu", "window-layout-changed"]);
+    stdout(root, &["set-option", "-g", "@sidebar_quota", "off"]);
+    // The TUI started by toggle must see only the fixture's session data.
+    for key in [
+        "HOME",
+        "CODEX_HOME",
+        "KIMI_CODE_HOME",
+        "TMUX_AGENT_ACTIVITY_DIR",
+    ] {
+        stdout(root, &["set-environment", key, root.to_str().unwrap()]);
+    }
+    let local = stdout(
+        root,
+        &[
+            "split-window",
+            "-d",
+            "-t",
+            &fixture.main,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sleep 1000",
+        ],
+    );
+    let new_window = || {
+        stdout(
+            root,
+            &[
+                "new-window",
+                "-d",
+                "-t",
+                "sidebar-width:",
+                "-P",
+                "-F",
+                "#{window_id}",
+                "sleep 1000",
+            ],
+        )
+    };
+    let other = new_window();
+    let destination = new_window();
+    let caller = fixture.display(&destination, "#{pane_id}");
+    stdout(root, &["resize-pane", "-Z", "-t", &fixture.main]);
+    fixture.run(&["toggle", &fixture.window, "/tmp", &fixture.main]);
+    assert_eq!(
+        fixture.display(&fixture.window, "#{@agent_sidebar_saved_zoom}"),
+        "1"
+    );
+    assert_eq!(
+        fixture.display(&fixture.sidebar, "#{@agent_sidebar_return_pane}"),
+        fixture.main
+    );
+
+    // Leave the sidebar focused, but move its original caller to a third window.
+    stdout(
+        root,
+        &["join-pane", "-d", "-s", &fixture.main, "-t", &other],
+    );
+    stdout(root, &["select-pane", "-t", &fixture.sidebar]);
+    let focus = "#{pane_id}|#{window_zoomed_flag}";
+    let untouched = fixture.display(&other, focus);
+    fixture.run(&["toggle", &destination, "/tmp", &caller]);
+
+    assert_eq!(fixture.display(&other, focus), untouched);
+    assert_eq!(
+        fixture.display(&fixture.window, focus),
+        format!("{local}|1")
+    );
+    assert_eq!(fixture.display(&destination, "#{pane_id}"), fixture.sidebar);
+}
+
+#[test]
 #[ignore = "requires local tmux and a real PTY client"]
 fn sidebar_width_tracks_terminal_resize_and_defers_zoom_repair() {
     let fixture = SidebarWidthFixture::new();

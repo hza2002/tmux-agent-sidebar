@@ -134,7 +134,7 @@ fn toggle_command(args: &[String]) -> Result<(), String> {
             return move_sidebar(&client, &sidebar, window_id, caller_pane, true);
         }
         if caller_pane.is_some_and(|pane| pane != sidebar.pane_id) {
-            return focus_existing_sidebar(&client, &sidebar.pane_id, caller_pane);
+            return focus_existing_sidebar(&client, &sidebar, caller_pane);
         }
         return disable_sidebar(&client, Some(window_id), caller_pane);
     }
@@ -471,13 +471,13 @@ fn open_sidebar(client: &impl TmuxClient, request: OpenRequest<'_>) -> Result<St
 
     let target = topology::ensure_slot(client, window_id, requested_return).inspect_err(|_| {
         clear_saved_state(client, window_id);
-        restore_pane_and_zoom(client, requested_return, &saved_zoom);
+        restore_pane_and_zoom(client, window_id, requested_return, saved_zoom == "1");
     })?;
     let sidebar_pane = target.slot.pane_id;
     let return_pane = target.return_pane;
     if mark_sidebar_owned(client, &sidebar_pane).is_err() {
         clear_saved_state(client, window_id);
-        restore_pane_and_zoom(client, &return_pane, &saved_zoom);
+        restore_pane_and_zoom(client, window_id, &return_pane, saved_zoom == "1");
         return Err("failed to mark sidebar ownership".into());
     }
     if client
@@ -492,7 +492,7 @@ fn open_sidebar(client: &impl TmuxClient, request: OpenRequest<'_>) -> Result<St
         .is_none()
     {
         clear_saved_state(client, window_id);
-        restore_pane_and_zoom(client, &return_pane, &saved_zoom);
+        restore_pane_and_zoom(client, window_id, &return_pane, saved_zoom == "1");
         return Err("failed to mark sidebar pane".into());
     }
     let shell_command = crate::cli::setup::shell_quote(request.self_bin);
@@ -517,7 +517,7 @@ fn open_sidebar(client: &impl TmuxClient, request: OpenRequest<'_>) -> Result<St
             "sidebar-slot",
         ]);
         clear_saved_state(client, window_id);
-        restore_pane_and_zoom(client, &return_pane, &saved_zoom);
+        restore_pane_and_zoom(client, window_id, &return_pane, saved_zoom == "1");
         return Err("failed to start sidebar pane".into());
     }
     if !return_pane.is_empty() {
@@ -535,7 +535,7 @@ fn open_sidebar(client: &impl TmuxClient, request: OpenRequest<'_>) -> Result<St
     } else {
         active_pane.as_str()
     };
-    if client.run(&["select-pane", "-t", focus_target]).is_none() {
+    if !select_pane_in_window(client, window_id, focus_target) {
         let _ = close_sidebar(client, window_id, Some(&return_pane));
         return Err("failed to select sidebar target".into());
     }
@@ -598,7 +598,7 @@ fn move_sidebar(
             target.slot
         }
         Err(error) => {
-            restore_pane_and_zoom(client, &target_return, &target_zoom);
+            restore_pane_and_zoom(client, target_window, &target_return, target_zoom == "1");
             return Err(error);
         }
     };
@@ -614,7 +614,7 @@ fn move_sidebar(
         ])
         .is_none()
     {
-        restore_pane_and_zoom(client, &target_return, &target_zoom);
+        restore_pane_and_zoom(client, target_window, &target_return, target_zoom == "1");
         return Err("failed to save target zoom state".into());
     }
     if !target_return.is_empty()
@@ -630,12 +630,12 @@ fn move_sidebar(
             .is_none()
     {
         clear_saved_state(client, target_window);
-        restore_pane_and_zoom(client, &target_return, &target_zoom);
+        restore_pane_and_zoom(client, target_window, &target_return, target_zoom == "1");
         return Err("failed to update sidebar return pane".into());
     }
 
     if source_active == sidebar.pane_id {
-        select_existing_pane(client, &source_return);
+        restore_pane_and_zoom(client, &sidebar.window_id, &source_return, false);
     }
 
     if client
@@ -674,43 +674,54 @@ fn move_sidebar(
                     &stored_return,
                 ]);
             }
-            restore_pane_and_zoom(client, &target_return, &target_zoom);
+            restore_pane_and_zoom(client, target_window, &target_return, target_zoom == "1");
             if source_active == sidebar.pane_id {
-                select_existing_pane(client, &sidebar.pane_id);
+                select_pane_in_window(client, &sidebar.window_id, &sidebar.pane_id);
             }
             return Err("failed to swap sidebar pane".to_string());
         }
     }
 
     clear_saved_state(client, &sidebar.window_id);
-    restore_pane_and_zoom(client, &source_return, &source_zoom);
+    restore_pane_and_zoom(
+        client,
+        &sidebar.window_id,
+        &source_return,
+        source_zoom == "1",
+    );
     topology::cleanup_slot_only_windows(client)?;
     let focus_target = if focus_sidebar {
         sidebar.pane_id.as_str()
     } else {
         target_return.as_str()
     };
-    select_existing_pane(client, focus_target);
+    select_pane_in_window(client, target_window, focus_target);
     notify_sidebar(client, &sidebar.pane_id);
     Ok(())
 }
 
-fn select_existing_pane(client: &impl TmuxClient, pane: &str) {
-    if pane_exists(client, pane) {
-        let _ = client.run(&["select-pane", "-t", pane]);
+// Qualify the target at command execution too. A user can move the pane
+// between our inventory read and either focus or zoom restoration.
+fn select_pane_in_window(client: &impl TmuxClient, window_id: &str, pane: &str) -> bool {
+    client
+        .run(&["select-pane", "-t", &format!("{window_id}.{pane}")])
+        .is_some()
+}
+
+fn restore_pane_and_zoom(client: &impl TmuxClient, window_id: &str, preferred: &str, zoom: bool) {
+    let Some(pane) = topology::return_pane(client, window_id, preferred) else {
+        return;
+    };
+    let selected = select_pane_in_window(client, window_id, &pane);
+    if selected && zoom {
+        restore_zoom(client, window_id, &pane);
     }
 }
 
-fn restore_pane_and_zoom(client: &impl TmuxClient, pane: &str, saved_zoom: &str) {
-    if !pane_exists(client, pane) {
-        return;
-    }
-    let _ = client.run(&["select-pane", "-t", pane]);
-    if saved_zoom == "1" {
-        let zoomed = client.display(pane, "#{window_zoomed_flag}");
-        if zoomed != "1" {
-            let _ = client.run(&["resize-pane", "-Z", "-t", pane]);
-        }
+fn restore_zoom(client: &impl TmuxClient, window_id: &str, pane: &str) {
+    let target = format!("{window_id}.{pane}");
+    if client.display(&target, "#{window_zoomed_flag}") == "0" {
+        let _ = client.run(&["resize-pane", "-Z", "-t", &target]);
     }
 }
 
@@ -807,7 +818,7 @@ fn find_sidebar(client: &impl TmuxClient, window_id: &str) -> Result<Option<Stri
 
 fn focus_existing_sidebar(
     client: &impl TmuxClient,
-    sidebar_pane: &str,
+    sidebar: &SidebarPane,
     caller_pane: Option<&str>,
 ) -> Result<(), String> {
     if let Some(caller) = caller_pane {
@@ -816,15 +827,15 @@ fn focus_existing_sidebar(
                 "set-option",
                 "-p",
                 "-t",
-                sidebar_pane,
+                &sidebar.pane_id,
                 tmux::SIDEBAR_RETURN_PANE,
                 caller,
             ])
             .ok_or_else(|| "failed to update sidebar return pane".to_string())?;
     }
-    client
-        .run(&["select-pane", "-t", sidebar_pane])
-        .ok_or_else(|| "failed to focus sidebar".to_string())?;
+    if !select_pane_in_window(client, &sidebar.window_id, &sidebar.pane_id) {
+        return Err("failed to focus sidebar".into());
+    }
     Ok(())
 }
 
@@ -923,7 +934,7 @@ fn close_sidebar_pane(
         return Err("failed to close sidebar pane".to_string());
     }
     clear_saved_state(client, &sidebar.window_id);
-    restore_pane_and_zoom(client, &target_pane, &saved_zoom);
+    restore_pane_and_zoom(client, &sidebar.window_id, &target_pane, saved_zoom == "1");
     Ok(())
 }
 
@@ -964,10 +975,9 @@ fn discard_sidebar_pane(client: &impl TmuxClient, sidebar: &SidebarPane) -> Resu
     }
     clear_saved_state(client, &sidebar.window_id);
     if saved_zoom == "1"
-        && !target_pane.is_empty()
-        && client.display(&sidebar.window_id, "#{window_zoomed_flag}") != "1"
+        && let Some(pane) = topology::return_pane(client, &sidebar.window_id, &target_pane)
     {
-        let _ = client.run(&["resize-pane", "-Z", "-t", &target_pane]);
+        restore_zoom(client, &sidebar.window_id, &pane);
     }
     Ok(())
 }
@@ -1194,7 +1204,7 @@ mod tests {
             tmux::SIDEBAR_RETURN_PANE,
             "%1"
         ]));
-        assert!(tmux.called(&["select-pane", "-t", "%9"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%9"]));
     }
 
     #[test]
@@ -1229,13 +1239,18 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(tmux.called(&["select-pane", "-t", "%1"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%1"]));
     }
 
     #[test]
     fn focus_existing_updates_return_pane_without_closing() {
         let tmux = FixtureTmux::with_responses([Some(""), Some("")]);
-        focus_existing_sidebar(&tmux, "%9", Some("%2")).unwrap();
+        let sidebar = SidebarPane {
+            pane_id: "%9".into(),
+            window_id: "@1".into(),
+            process_alive: true,
+        };
+        focus_existing_sidebar(&tmux, &sidebar, Some("%2")).unwrap();
         assert!(tmux.called(&[
             "set-option",
             "-p",
@@ -1244,7 +1259,7 @@ mod tests {
             tmux::SIDEBAR_RETURN_PANE,
             "%2"
         ]));
-        assert!(tmux.called(&["select-pane", "-t", "%9"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%9"]));
         assert!(
             !tmux
                 .calls
@@ -1281,7 +1296,7 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            target_exists.then_some("%1"),
+            target_exists.then_some("%1|@1||101|0|/dev/ttys001"),
             target_exists.then_some(""),
             target_exists.then_some("0"),
             target_exists.then_some(""),
@@ -1299,8 +1314,8 @@ mod tests {
                 .iter()
                 .any(|call| call[0] == "select-layout")
         );
-        assert!(tmux.called(&["select-pane", "-t", "%1"]));
-        assert!(tmux.called(&["resize-pane", "-Z", "-t", "%1"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%1"]));
+        assert!(tmux.called(&["resize-pane", "-Z", "-t", "@1.%1"]));
         assert!(tmux.called(&[
             "set-option",
             "-w",
@@ -1329,6 +1344,62 @@ mod tests {
                 .iter()
                 .any(|call| call[0] == "resize-pane")
         );
+    }
+
+    #[test]
+    fn moving_or_removing_a_sidebar_never_follows_a_relocated_return_pane() {
+        // %7 was the caller in @1. It still exists, but join-pane moved it to @3.
+        #[derive(Default)]
+        struct Relocated(RefCell<Vec<String>>);
+
+        impl TmuxClient for Relocated {
+            fn run(&self, args: &[&str]) -> Option<String> {
+                let value = match args {
+                    ["show-option", .., tmux::SIDEBAR_RETURN_PANE] => "%7",
+                    ["show-option", .., tmux::SIDEBAR_SAVED_ZOOM] => "1",
+                    ["display-message", .., "#{window_panes}"] => "2",
+                    ["display-message", .., "#{window_zoomed_flag}"] => "0",
+                    ["display-message", "-t", "@1", "-p", "#{pane_id}"] => "%9",
+                    ["display-message", "-t", "@2", "-p", "#{pane_id}"] => "%2",
+                    ["display-message", "-p", "-t", pane, "#{pane_id}"] => pane,
+                    ["list-panes", "-a", ..] => {
+                        "%9|@1|sidebar|109|0|/dev/tty9|109|\n%1|@1||101|0|/dev/tty1||\n%2|@2||102|0|/dev/tty2||\n%3|@2|sidebar-slot|0|0|||\n%7|@3||107|0|/dev/tty7||"
+                    }
+                    ["list-panes", "-t", "@1", ..] => "%1|@1||101|0|/dev/tty1||",
+                    ["select-pane" | "resize-pane", ..] => {
+                        self.0.borrow_mut().push(args.join(" "));
+                        ""
+                    }
+                    _ => "",
+                };
+                Some(value.to_owned())
+            }
+        }
+
+        let sidebar = SidebarPane {
+            pane_id: "%9".into(),
+            window_id: "@1".into(),
+            process_alive: true,
+        };
+        let tmux = Relocated::default();
+        move_sidebar(&tmux, &sidebar, "@2", Some("%2"), false).unwrap();
+        let mut moved = tmux.0.take();
+        // The source may be selected both before and after the swap.
+        moved.dedup();
+        close_sidebar_pane(&tmux, &sidebar, None).unwrap();
+        let closed = tmux.0.take();
+        discard_sidebar_pane(&tmux, &sidebar).unwrap();
+        let discarded = tmux.0.take();
+        assert_eq!(
+            moved,
+            [
+                "select-pane -t @1.%1",
+                "resize-pane -Z -t @1.%1",
+                "select-pane -t @2.%2",
+            ]
+        );
+        assert_eq!(closed, ["select-pane -t @1.%1", "resize-pane -Z -t @1.%1"]);
+        assert_eq!(discarded, ["resize-pane -Z -t @1.%1"]);
     }
 
     #[test]
@@ -1403,7 +1474,7 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
         ]);
 
@@ -1448,7 +1519,7 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            Some("%10"),
+            Some("%10|@1||110|0|/dev/ttys010"),
             Some(""),
         ]);
         close_sidebar(&tmux, "@1", Some("%9")).unwrap();
@@ -1462,7 +1533,7 @@ mod tests {
             .position(|call| call[0] == "kill-pane")
             .unwrap();
         assert!(split < kill);
-        assert!(tmux.called(&["select-pane", "-t", "%10"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%10"]));
     }
 
     #[test]
@@ -1526,7 +1597,7 @@ mod tests {
             None,
             Some(""),
             Some(""),
-            Some("%10"),
+            Some("%10|@1||110|0|/dev/ttys010"),
             Some(""),
         ]);
         let sidebar = SidebarPane {
@@ -1669,17 +1740,16 @@ mod tests {
             ),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             Some(""),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             Some(
                 "%3|@1|sidebar-slot|0|0|\n%1|@1||101|0|/dev/ttys001\n%9|@2|sidebar|900|0|/dev/ttys009|900|tmux-agent-sidebar\n%2|@2||102|0|/dev/ttys002",
             ),
-            Some("%2"),
             Some(""),
             Some(""),
         ]);
@@ -1692,8 +1762,8 @@ mod tests {
         move_sidebar(&tmux, &sidebar, "@2", Some("%2"), false).unwrap();
 
         assert!(tmux.called(&["swap-pane", "-d", "-s", "%9", "-t", "%3",]));
-        assert!(tmux.called(&["select-pane", "-t", "%1"]));
-        assert!(tmux.called(&["select-pane", "-t", "%2"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%1"]));
+        assert!(tmux.called(&["select-pane", "-t", "@2.%2"]));
     }
 
     #[test]
@@ -1711,12 +1781,12 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some(""),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             Some(
                 "%3|@1|sidebar-slot|0|0|\n%1|@1||101|0|/dev/ttys001\n%9|@2|sidebar|900|0|/dev/ttys009|900|tmux-agent-sidebar\n%2|@2||102|0|/dev/ttys002",
             ),
-            Some("%2"),
             Some(""),
             Some(""),
         ]);
@@ -1755,16 +1825,15 @@ mod tests {
             ),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             None,
             Some("@1"),
             Some(""),
             Some(""),
             Some(""),
-            Some("%2"),
+            Some("%2|@2||102|0|/dev/ttys002"),
             Some(""),
-            Some("%9"),
             Some(""),
         ]);
         let sidebar = SidebarPane {
@@ -1774,6 +1843,8 @@ mod tests {
         };
 
         assert!(move_sidebar(&tmux, &sidebar, "@2", Some("%2"), false).is_err());
+        assert!(tmux.called(&["select-pane", "-t", "@2.%2"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%9"]));
         assert!(!tmux.called(&["kill-pane", "-t", "%10"]));
         assert!(tmux.called(&[
             "set-option",
@@ -1803,12 +1874,11 @@ mod tests {
             Some("@2"),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             Some(
                 "%3|@1|sidebar-slot|0|0|\n%1|@1||101|0|/dev/ttys001\n%9|@2|sidebar|900|0|/dev/ttys009|900|tmux-agent-sidebar\n%2|@2||102|0|/dev/ttys002",
             ),
-            Some("%2"),
             Some(""),
             Some(""),
         ]);
@@ -1819,8 +1889,8 @@ mod tests {
         };
 
         move_sidebar(&tmux, &sidebar, "@2", Some("%2"), false).unwrap();
-        assert!(tmux.called(&["select-pane", "-t", "%1"]));
-        assert!(tmux.called(&["select-pane", "-t", "%2"]));
+        assert!(tmux.called(&["select-pane", "-t", "@1.%1"]));
+        assert!(tmux.called(&["select-pane", "-t", "@2.%2"]));
     }
 
     #[test]
@@ -1836,16 +1906,15 @@ mod tests {
             ),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             None,
             Some(""),
             Some(""),
             Some(""),
             Some(""),
-            Some("%2"),
+            Some("%2|@2||102|0|/dev/ttys002"),
             Some(""),
-            Some("%9"),
             Some(""),
         ]);
         let sidebar = SidebarPane {
@@ -1877,7 +1946,7 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
             Some("0"),
             Some(""),
@@ -1890,8 +1959,8 @@ mod tests {
 
         close_sidebar_pane(&tmux, &sidebar, Some("%2")).unwrap();
 
-        assert!(tmux.called(&["resize-pane", "-Z", "-t", "%1"]));
-        assert!(!tmux.called(&["resize-pane", "-Z", "-t", "%2"]));
+        assert!(tmux.called(&["resize-pane", "-Z", "-t", "@1.%1"]));
+        assert!(!tmux.called(&["resize-pane", "-Z", "-t", "@2.%2"]));
     }
 
     #[test]
@@ -1921,7 +1990,7 @@ mod tests {
             Some(""),
             Some(""),
             Some(""),
-            Some("%1"),
+            Some("%1|@1||101|0|/dev/ttys001"),
             Some(""),
         ]);
 

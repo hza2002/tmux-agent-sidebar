@@ -125,6 +125,18 @@ impl Inventory {
     }
 }
 
+/// A saved pane ID survives join-pane and swap-pane. Only prefer it while it
+/// still identifies an ordinary pane in the window being restored.
+pub(super) fn return_pane(
+    client: &impl TmuxClient,
+    window_id: &str,
+    preferred: &str,
+) -> Option<String> {
+    Inventory::query_with_scope(client, Some(window_id))
+        .ok()?
+        .ordinary_pane(window_id, preferred)
+}
+
 /// Width repair uses the same strict ownership contract as lifecycle commands,
 /// scoped by physical window ID so linked windows have no session ambiguity.
 pub(super) fn owned_panes_in_window(
@@ -436,6 +448,30 @@ mod tests {
                 .push(args.iter().map(|arg| arg.to_string()).collect());
             self.responses.borrow_mut().pop_front().flatten()
         }
+    }
+
+    #[test]
+    fn return_pane_prefers_local_ordinary_panes_and_skips_infrastructure() {
+        let panes = "%2|@1||102|0|/dev/tty2||
+%1|@1|sidebar-slot||1|||
+%4|@1|sidebar|104|0|/dev/tty4|104|
+%3|@1||103|0|/dev/tty3||
+%7|@2||107|0|/dev/tty7||";
+        for (preferred, expected) in [
+            ("%3", "%3"),
+            ("%1", "%2"),
+            ("%4", "%2"),
+            ("%7", "%2"),
+            ("%99", "%2"),
+        ] {
+            let tmux = FixtureTmux::with_responses([Some(panes)]);
+            assert_eq!(
+                return_pane(&tmux, "@1", preferred).as_deref(),
+                Some(expected)
+            );
+        }
+        let tmux = FixtureTmux::with_responses([Some("%1|@1|sidebar-slot||1|||")]);
+        assert_eq!(return_pane(&tmux, "@1", "%1"), None);
     }
 
     #[test]
