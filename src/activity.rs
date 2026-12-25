@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use crate::tool_name::CanonicalTool;
 
@@ -101,22 +102,40 @@ pub enum ToolColorClass {
 }
 
 pub fn log_file_path(pane_id: &str) -> PathBuf {
-    let encoded = pane_id.replace('%', "_");
-    let dir = std::env::var_os(ACTIVITY_DIR_ENV).unwrap_or_else(|| OsString::from("/tmp"));
-    log_file_path_in_server(
-        PathBuf::from(dir),
-        &encoded,
-        std::env::var("TMUX").ok().as_deref(),
-    )
+    LogPaths::current().path(pane_id)
 }
 
-fn log_file_path_in_server(dir: PathBuf, encoded: &str, tmux: Option<&str>) -> PathBuf {
-    let server = crate::pane_lock::server_id(tmux);
-    dir.join(format!("tmux-agent-activity-{server}{encoded}.log"))
+/// Resolve the server socket once for all panes in a refresh.
+pub(crate) struct LogPaths {
+    dir: PathBuf,
+    server: String,
+}
+
+impl LogPaths {
+    pub(crate) fn current() -> Self {
+        let dir = std::env::var_os(ACTIVITY_DIR_ENV).unwrap_or_else(|| OsString::from("/tmp"));
+        Self::new(PathBuf::from(dir), std::env::var("TMUX").ok().as_deref())
+    }
+
+    fn new(dir: PathBuf, tmux: Option<&str>) -> Self {
+        Self {
+            dir,
+            server: crate::pane_lock::server_id(tmux),
+        }
+    }
+
+    pub(crate) fn path(&self, pane_id: &str) -> PathBuf {
+        let encoded = pane_id.replace('%', "_");
+        self.dir
+            .join(format!("tmux-agent-activity-{}{encoded}.log", self.server))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogVersion {
+    // Rotation and same-size rewrites can preserve mtime.
+    inode: u64,
+    changed: (i64, i64),
     modified: std::time::SystemTime,
     len: u64,
 }
@@ -124,50 +143,89 @@ pub struct LogVersion {
 /// A cheap cache key for activity logs. File length detects appends that share
 /// a timestamp with the previous write on filesystems with coarser clocks.
 pub fn log_version(pane_id: &str) -> Option<LogVersion> {
-    let metadata = fs::metadata(log_file_path(pane_id)).ok()?;
+    version_at(&log_file_path(pane_id))
+}
+
+fn version_at(path: &Path) -> Option<LogVersion> {
+    let metadata = fs::metadata(path).ok()?;
     Some(LogVersion {
+        inode: metadata.ino(),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
         modified: metadata.modified().ok()?,
         len: metadata.len(),
     })
 }
 
-fn parse_entry(line: &str) -> Option<ActivityEntry> {
+/// One pane's log for a single refresh. The task list and the focused
+/// activity tab can both need the contents, or both hit their own caches.
+pub(crate) struct ActivityLog {
+    path: PathBuf,
+    pub(crate) version: Option<LogVersion>,
+    content: Option<String>,
+}
+
+impl ActivityLog {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            version: version_at(&path),
+            path,
+            content: None,
+        }
+    }
+
+    fn content(&mut self) -> &str {
+        self.content.get_or_insert_with(|| {
+            fs::read_to_string(&self.path).unwrap_or_else(|_| {
+                // A failed read clears both views and must be retried next tick.
+                self.version = None;
+                String::new()
+            })
+        })
+    }
+
+    pub(crate) fn entries(&mut self, max_entries: usize) -> Vec<ActivityEntry> {
+        parse_entries(self.content(), max_entries)
+    }
+
+    pub(crate) fn task_progress(&mut self) -> TaskProgress {
+        // TaskCreate can be far outside the display window.
+        reduce_tasks(
+            self.content()
+                .split('\n')
+                .filter_map(parse_entry)
+                .map(|(_, tool, label)| (tool, label)),
+        )
+    }
+}
+
+fn parse_entry(line: &str) -> Option<(&str, &str, &str)> {
     let mut parts = line.splitn(3, '|');
-    let timestamp = parts.next()?.to_string();
-    let tool = parts.next()?.to_string();
-    let label = parts.next().unwrap_or("").to_string();
-    Some(ActivityEntry {
-        timestamp,
-        tool,
-        label,
-    })
+    Some((parts.next()?, parts.next()?, parts.next().unwrap_or("")))
 }
 
 pub fn read_activity_log(pane_id: &str, max_entries: usize) -> Vec<ActivityEntry> {
-    let path = log_file_path(pane_id);
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
+    let content = fs::read_to_string(log_file_path(pane_id)).unwrap_or_default();
+    parse_entries(&content, max_entries)
+}
 
-    if max_entries > 0 {
-        // Only parse the last N lines (avoid allocating the full Vec)
-        let entries: Vec<ActivityEntry> = content
-            .rsplit('\n')
-            .filter(|l| !l.is_empty())
-            .take(max_entries)
-            .filter_map(parse_entry)
-            .collect();
-        // rsplit yields newest-first, which is the desired order (reverse chronological)
-        entries
+fn parse_entries(content: &str, max_entries: usize) -> Vec<ActivityEntry> {
+    // The limit counts non-empty lines, including malformed lines and reset markers.
+    let limit = if max_entries == 0 {
+        usize::MAX
     } else {
-        // Parse all entries in reverse order
-        content
-            .rsplit('\n')
-            .filter(|l| !l.is_empty())
-            .filter_map(parse_entry)
-            .collect()
-    }
+        max_entries
+    };
+    content
+        .rsplit('\n')
+        .filter(|line| !line.is_empty())
+        .take(limit)
+        .filter_map(parse_entry)
+        .map(|(timestamp, tool, label)| ActivityEntry {
+            timestamp: timestamp.to_owned(),
+            tool: tool.to_owned(),
+            label: label.to_owned(),
+        })
+        .collect()
 }
 
 /// Per-task status extracted from the activity log.
@@ -220,24 +278,28 @@ pub const TASK_RESET_MARKER: &str = "__task_reset__";
 /// Parse task progress from activity log entries.
 /// Entries are in reverse chronological order (newest first), so we reverse to process in order.
 pub fn parse_task_progress(entries: &[ActivityEntry]) -> TaskProgress {
-    let mut tasks: Vec<(String, String, TaskStatus)> = Vec::new(); // (id, subject, status)
+    reduce_tasks(
+        entries
+            .iter()
+            .rev()
+            .map(|entry| (entry.tool.as_str(), entry.label.as_str())),
+    )
+}
 
-    // Process in chronological order (entries are newest-first)
-    for entry in entries.iter().rev() {
-        match entry.tool.as_str() {
+/// Consume chronological events, owning only the subjects that survive.
+fn reduce_tasks<'a>(events: impl Iterator<Item = (&'a str, &'a str)>) -> TaskProgress {
+    let mut tasks: Vec<(&str, &str, TaskStatus)> = Vec::new(); // (id, subject, status)
+    for (tool, label) in events {
+        match tool {
             TASK_RESET_MARKER => {
                 tasks.clear();
             }
             "TaskCreate" => {
                 // Label format: "#1 subject" or just "subject"
-                let (id, subject) = if entry.label.starts_with('#') {
-                    let rest = &entry.label[1..];
-                    match rest.find(' ') {
-                        Some(pos) => (rest[..pos].to_string(), rest[pos + 1..].to_string()),
-                        None => (rest.to_string(), String::new()),
-                    }
+                let (id, subject) = if let Some(rest) = label.strip_prefix('#') {
+                    rest.split_once(' ').unwrap_or((rest, ""))
                 } else {
-                    (String::new(), entry.label.clone())
+                    ("", label)
                 };
                 // Reset when a new task set starts:
                 // - ID already exists (restarted session reusing IDs), or
@@ -245,7 +307,7 @@ pub fn parse_task_progress(entries: &[ActivityEntry]) -> TaskProgress {
                 let all_done =
                     !tasks.is_empty() && tasks.iter().all(|(_, _, s)| *s == TaskStatus::Completed);
                 let id_exists =
-                    !id.is_empty() && tasks.iter().any(|(existing_id, _, _)| existing_id == &id);
+                    !id.is_empty() && tasks.iter().any(|(existing_id, _, _)| *existing_id == id);
                 if id_exists || all_done {
                     tasks.clear();
                 }
@@ -253,22 +315,20 @@ pub fn parse_task_progress(entries: &[ActivityEntry]) -> TaskProgress {
             }
             "TaskUpdate" => {
                 // Label format: "completed #1" or "in_progress #2"
-                let parts: Vec<&str> = entry.label.splitn(2, ' ').collect();
-                if parts.len() == 2 {
-                    let status_str = parts[0];
-                    let id = parts[1].trim_start_matches('#');
+                if let Some((status_str, target)) = label.split_once(' ') {
+                    let id = target.trim_start_matches('#');
                     let new_status = match status_str {
                         "completed" => TaskStatus::Completed,
                         "in_progress" => TaskStatus::InProgress,
                         "deleted" => {
                             // Remove deleted tasks
-                            tasks.retain(|(tid, _, _)| tid != id);
+                            tasks.retain(|(tid, _, _)| *tid != id);
                             continue;
                         }
                         _ => TaskStatus::Pending,
                     };
                     // Find and update matching task
-                    if let Some(task) = tasks.iter_mut().find(|(tid, _, _)| tid == id) {
+                    if let Some(task) = tasks.iter_mut().find(|(tid, _, _)| *tid == id) {
                         task.2 = new_status;
                     }
                 }
@@ -280,7 +340,7 @@ pub fn parse_task_progress(entries: &[ActivityEntry]) -> TaskProgress {
     TaskProgress {
         tasks: tasks
             .into_iter()
-            .map(|(_, subject, status)| (subject, status))
+            .map(|(_, subject, status)| (subject.to_owned(), status))
             .collect(),
     }
 }
@@ -308,6 +368,34 @@ mod tests {
         assert_eq!(entries[2].tool, "Read");
 
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn task_and_display_views_share_one_read_in_a_refresh() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            "10:00|TaskCreate|#1 stale\n10:01|__task_reset__\n\
+             10:02|TaskCreate|#2 build | test\n10:03|TaskCreate|no id\n\
+             10:04|TaskUpdate|in_progress ##2\nmalformed\n10:05|Read",
+        )
+        .unwrap();
+        let mut log = ActivityLog::new(file.path().to_owned());
+        let progress = log.task_progress();
+        file.close().unwrap();
+
+        let entries = log.entries(0);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0].label, "");
+        assert_eq!(entries[4].tool, TASK_RESET_MARKER);
+        assert_eq!(parse_task_progress(&entries).tasks, progress.tasks);
+        assert_eq!(
+            progress.tasks,
+            [
+                ("build | test".into(), TaskStatus::InProgress),
+                ("no id".into(), TaskStatus::Pending),
+            ]
+        );
     }
 
     #[test]
@@ -451,7 +539,7 @@ mod tests {
 
     #[test]
     fn server_logs_are_separate_and_client_suffix_independent() {
-        let path = |tmux| log_file_path_in_server(PathBuf::from("/tmp"), "_0", Some(tmux));
+        let path = |tmux| LogPaths::new(PathBuf::from("/tmp"), Some(tmux)).path("%0");
         assert_eq!(path("/tmp/a,1,0"), path("/tmp/a,2,4"));
         assert_ne!(path("/tmp/a,1,0"), path("/tmp/b,1,0"));
     }
@@ -460,13 +548,10 @@ mod tests {
     fn test_log_file_path() {
         let path = log_file_path("%5");
         let expected_dir = std::env::var_os(ACTIVITY_DIR_ENV).unwrap_or_else(|| "/tmp".into());
+        let server = crate::pane_lock::server_id(std::env::var("TMUX").ok().as_deref());
         assert_eq!(
             path,
-            log_file_path_in_server(
-                PathBuf::from(expected_dir),
-                "_5",
-                std::env::var("TMUX").ok().as_deref()
-            )
+            PathBuf::from(expected_dir).join(format!("tmux-agent-activity-{server}_5.log"))
         );
     }
 

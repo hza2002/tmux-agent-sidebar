@@ -6,7 +6,7 @@ use crate::cli::sanitize_tmux_value;
 use crate::process::ProcessSnapshot;
 use crate::tmux::{self, PaneStatus, SessionInfo};
 
-use super::AppState;
+use super::{AppState, PaneRuntimeState};
 
 /// Cumulative rollout stages, selected once at sidebar startup.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -35,16 +35,6 @@ pub(crate) enum TaskProgressDecision {
     Show,
     Dismiss { total: usize },
     Skip,
-}
-
-/// A per-pane task-progress update computed in the first pass of
-/// `refresh_task_progress`, applied back to `pane_states` in the second pass.
-struct PaneTaskUpdate {
-    pane_id: String,
-    progress: Option<TaskProgress>,
-    dismissed_total: Option<usize>,
-    inactive_since: Option<u64>,
-    log_version: Option<activity::LogVersion>,
 }
 
 struct ResponseReviewSnapshot<'a> {
@@ -253,7 +243,6 @@ impl AppState {
 
     fn refresh_activity_data(&mut self) {
         self.refresh_activity_log();
-        self.refresh_task_progress();
         self.auto_switch_tab();
     }
 
@@ -380,91 +369,27 @@ impl AppState {
         None
     }
 
-    pub(crate) fn refresh_task_progress(&mut self) {
-        let mut updates: Vec<PaneTaskUpdate> = Vec::new();
+    /// Update every pane and pass the focused log on to the activity tab.
+    pub(crate) fn refresh_task_progress(&mut self) -> Option<activity::ActivityLog> {
+        let paths = activity::LogPaths::current();
+        let focus = self.focus_state.focused_pane_id.as_deref();
+        let mut focused_log = None;
         for group in &self.repo_groups {
             for (pane, _) in &group.panes {
-                let prior_state = self.pane_state(&pane.pane_id).cloned().unwrap_or_default();
-                let current_version = activity::log_version(&pane.pane_id);
-                // Skip the (full-file) re-parse when the activity log
-                // hasn't been touched since the last tick AND the pane
-                // is still active. We must still re-evaluate the
-                // inactive-grace path while the agent is idle so that a
-                // long-stalled progress bar gets dismissed even if the
-                // log file itself stops changing.
-                let agent_active = pane.status.is_active();
-                let log_unchanged = current_version.is_some()
-                    && current_version == prior_state.task_progress_log_version;
-                if log_unchanged && agent_active {
-                    updates.push(PaneTaskUpdate {
-                        pane_id: pane.pane_id.clone(),
-                        progress: prior_state.task_progress.clone(),
-                        dismissed_total: prior_state.task_dismissed_total,
-                        inactive_since: None,
-                        log_version: current_version,
-                    });
-                    continue;
+                let id = pane.pane_id.as_str();
+                let state = match self.pane_states.get_mut(id) {
+                    Some(state) => state,
+                    None => self.pane_states.entry_mut(id),
+                };
+                let mut log = activity::ActivityLog::new(paths.path(id));
+                update_task_progress(state, &mut log, pane.status.is_active(), self.now);
+                if focus == Some(id) {
+                    focused_log = Some(log);
                 }
-                // Read all entries for task progress (not limited to display max)
-                // so that TaskCreate entries aren't lost when subagents flood the log
-                let entries = activity::read_activity_log(&pane.pane_id, 0);
-                let progress = activity::parse_task_progress(&entries);
-                // Debounce inactive→dismiss transition to avoid flicker.
-                //
-                // The agent status can briefly drop to idle during normal operation
-                // (e.g. when Claude Code processes a system prompt or between tool
-                // calls). Without a grace period, the 1-second refresh cycle can
-                // catch that transient idle state and immediately hide the task
-                // progress bar, causing a visible flicker.
-                //
-                // We track when each pane first appeared inactive and only dismiss
-                // after INACTIVE_GRACE_SECS have elapsed. If the agent returns to
-                // Running/Waiting within that window, the timer is reset.
-                const INACTIVE_GRACE_SECS: u64 = 3;
-
-                let next_inactive_since = if !agent_active {
-                    Some(prior_state.inactive_since.unwrap_or(self.now))
-                } else {
-                    None
-                };
-                let grace_expired = next_inactive_since
-                    .is_some_and(|since| self.now.saturating_sub(since) >= INACTIVE_GRACE_SECS);
-
-                let decision = if grace_expired && !progress.is_empty() && !progress.all_completed()
-                {
-                    TaskProgressDecision::Dismiss {
-                        total: progress.total(),
-                    }
-                } else {
-                    classify_task_progress(&progress, prior_state.task_dismissed_total)
-                };
-                let next_progress = match decision {
-                    TaskProgressDecision::Clear => None,
-                    TaskProgressDecision::Show => Some(progress),
-                    TaskProgressDecision::Dismiss { .. } => None,
-                    TaskProgressDecision::Skip => prior_state.task_progress.clone(),
-                };
-                let next_dismissed_total = match decision {
-                    TaskProgressDecision::Clear | TaskProgressDecision::Show => None,
-                    TaskProgressDecision::Dismiss { total } => Some(total),
-                    TaskProgressDecision::Skip => prior_state.task_dismissed_total,
-                };
-                updates.push(PaneTaskUpdate {
-                    pane_id: pane.pane_id.clone(),
-                    progress: next_progress,
-                    dismissed_total: next_dismissed_total,
-                    inactive_since: next_inactive_since,
-                    log_version: current_version,
-                });
             }
         }
-        for update in updates {
-            let pane_state = self.pane_state_mut(&update.pane_id);
-            pane_state.inactive_since = update.inactive_since;
-            pane_state.task_dismissed_total = update.dismissed_total;
-            pane_state.task_progress = update.progress;
-            pane_state.task_progress_log_version = update.log_version;
-        }
+        // Focus may be on a shell or editor outside the agent groups.
+        focus.map(|id| focused_log.unwrap_or_else(|| activity::ActivityLog::new(paths.path(id))))
     }
 
     /// Run the background-shell liveness sweep at most once per
@@ -488,14 +413,16 @@ impl AppState {
     }
 
     pub(crate) fn refresh_activity_log(&mut self) {
-        let Some(ref pane_id) = self.focus_state.focused_pane_id else {
+        let (Some(mut log), Some(pane_id)) = (
+            self.refresh_task_progress(),
+            &self.focus_state.focused_pane_id,
+        ) else {
             self.activity.replace_entries(Vec::new());
             self.activity.log_cache = None;
             return;
         };
-        let current_version = activity::log_version(pane_id);
         if let (Some(version), Some((cached_id, cached_version))) =
-            (current_version, self.activity.log_cache.as_ref())
+            (log.version, self.activity.log_cache.as_ref())
             && cached_id == pane_id
             && *cached_version == version
         {
@@ -503,12 +430,61 @@ impl AppState {
         }
         // Task-reset markers are internal bookkeeping for parse_task_progress;
         // they should never appear in the user-facing Activity tab.
-        let mut entries = activity::read_activity_log(pane_id, self.activity.max_entries);
+        let mut entries = log.entries(self.activity.max_entries);
         entries.retain(|e| e.tool != activity::TASK_RESET_MARKER);
         // `replace_entries` re-anchors the cursor: the refresh must not move the
         // copy target onto a different command.
         self.activity.replace_entries(entries);
-        self.activity.log_cache = current_version.map(|m| (pane_id.clone(), m));
+        self.activity.log_cache = log.version.map(|m| (pane_id.clone(), m));
+    }
+}
+
+fn update_task_progress(
+    state: &mut PaneRuntimeState,
+    log: &mut activity::ActivityLog,
+    active: bool,
+    now: u64,
+) {
+    const INACTIVE_GRACE_SECS: u64 = 3;
+
+    // A new idle period can show previously timed-out tasks again. Only
+    // their count survives dismissal, so recover them from the log.
+    let recheck_dismissal =
+        !active && state.inactive_since.is_none() && state.task_dismissed_total.is_some();
+    state.inactive_since = if active {
+        None
+    } else {
+        Some(state.inactive_since.unwrap_or(now))
+    };
+
+    let unchanged = log.version.is_some() && log.version == state.task_progress_log_version;
+    if !unchanged || recheck_dismissal {
+        let progress = log.task_progress();
+        state.task_progress_log_version = log.version;
+        match classify_task_progress(&progress, state.task_dismissed_total) {
+            TaskProgressDecision::Clear => {
+                state.task_progress = None;
+                state.task_dismissed_total = None;
+            }
+            TaskProgressDecision::Show => {
+                state.task_progress = Some(progress);
+                state.task_dismissed_total = None;
+            }
+            TaskProgressDecision::Dismiss { total } => {
+                state.task_progress = None;
+                state.task_dismissed_total = Some(total);
+            }
+            TaskProgressDecision::Skip => {}
+        }
+    }
+
+    // The timer advances even when neither the log nor the pane has changed.
+    if state
+        .inactive_since
+        .is_some_and(|since| now.saturating_sub(since) >= INACTIVE_GRACE_SECS)
+        && let Some(progress) = state.task_progress.take()
+    {
+        state.task_dismissed_total = Some(progress.total());
     }
 }
 
@@ -1526,6 +1502,128 @@ mod tests {
             !state.quota_activity.codex_active(),
             "waiting uses the long fallback interval"
         );
+    }
+
+    fn activity_fixture(tag: &str, contents: &str) -> (String, tempfile::TempPath) {
+        use std::io::Write;
+
+        let id = format!("%activity-{tag}-{}", std::process::id());
+        let path = activity::log_file_path(&id);
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let path = tempfile::TempPath::try_from_path(path).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        (id, path)
+    }
+
+    #[test]
+    fn focused_log_limits_raw_lines_but_keeps_older_tasks_and_the_copy_target() {
+        use std::io::Write;
+
+        let (id, path) = activity_fixture(
+            "window",
+            indoc::indoc! {"
+                10:00|TaskCreate|#1 stale
+                10:01|__task_reset__
+                10:02|TaskCreate|#2 build | test
+                10:03|Bash|cat a | wc -l
+
+                malformed
+                10:04|Read|a
+            "},
+        );
+        let mut state = state_with_panes(vec![test_pane(&id)]);
+        state.focus_state.focused_pane_id = Some(id.clone());
+        state.activity.max_entries = 5;
+        state.refresh_activity_data();
+        assert_eq!(state.activity.entries.len(), 3);
+        assert_eq!(state.activity.entries[2].tool, "TaskCreate");
+        state.activity.selected = 1;
+
+        // Both task creation lines are now outside the display window.
+        let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+        writeln!(file, "10:05|TaskUpdate|in_progress #2\n10:06|Read|b").unwrap();
+        state.refresh_activity_data();
+        assert_eq!(state.activity.entries.len(), 4);
+        assert_eq!(state.activity.selected, 3);
+        assert_eq!(state.activity_copy_text().as_deref(), Some("cat a | wc -l"));
+        assert_eq!(
+            state.pane_task_progress(&id).unwrap().tasks,
+            [("build | test".into(), activity::TaskStatus::InProgress)]
+        );
+    }
+
+    #[test]
+    fn switching_focus_with_equal_versions_and_recreating_a_missing_log() {
+        let (a, _path_a) = activity_fixture("a", "10:00|TaskCreate|#1 a\n");
+        let (b, path_b) = activity_fixture("b", "10:00|TaskCreate|#1 b\n");
+        let mut state = state_with_panes(vec![test_pane(&a), test_pane(&b)]);
+        state.focus_state.focused_pane_id = Some(a.clone());
+        state.refresh_activity_data();
+        assert_eq!(state.activity_copy_text().as_deref(), Some("#1 a"));
+        state.focus_state.focused_pane_id = Some(b.clone());
+        state.refresh_activity_data();
+        assert_eq!(state.activity_copy_text().as_deref(), Some("#1 b"));
+
+        path_b.close().unwrap();
+        state.refresh_activity_data();
+        assert!(state.activity.log_cache.is_none());
+        assert!(state.activity_copy_text().is_none());
+        assert!(state.pane_task_progress(&b).is_none());
+        assert!(
+            state
+                .pane_state(&b)
+                .unwrap()
+                .task_progress_log_version
+                .is_none()
+        );
+        assert!(state.pane_task_progress(&a).is_some());
+
+        let (_, _restored) = activity_fixture("b", "10:00|TaskCreate|#1 c\n");
+        state.refresh_activity_data();
+        assert_eq!(state.activity_copy_text().as_deref(), Some("#1 c"));
+        assert_eq!(state.pane_task_progress(&b).unwrap().tasks[0].0, "c");
+    }
+
+    #[test]
+    fn idle_and_focused_views_observe_equal_size_log_replacement() {
+        let (id, path) = activity_fixture("original", "10:00|TaskCreate|#1 old\n");
+        let (_, replacement) = activity_fixture("replacement", "10:00|TaskCreate|#1 new\n");
+        let mut state = state_with_panes(vec![test_pane(&id)]);
+        state.repo_groups[0].panes[0].0.status = PaneStatus::Idle;
+        state.focus_state.focused_pane_id = Some(id.clone());
+        state.refresh_activity_data();
+        assert_eq!(state.activity_copy_text().as_deref(), Some("#1 old"));
+
+        // Both files have the same length and explicitly fixed modification time.
+        replacement.persist(&path).unwrap();
+        state.refresh_activity_data();
+        assert_eq!(state.pane_task_progress(&id).unwrap().tasks[0].0, "new");
+        assert_eq!(state.activity_copy_text().as_deref(), Some("#1 new"));
+    }
+
+    #[test]
+    fn unchanged_log_preserves_dismissal_until_a_new_idle_grace_period() {
+        let (id, _path) = activity_fixture("idle", "10:00|TaskCreate|#1 pending\n");
+        let mut state = state_with_panes(vec![test_pane(&id)]);
+        state.repo_groups[0].panes[0].0.status = PaneStatus::Idle;
+        state.now = 100;
+        state.refresh_activity_data();
+        assert!(state.pane_task_progress(&id).is_some());
+        state.now = 103;
+        state.refresh_activity_data();
+        assert_eq!(state.pane_task_dismissed_total(&id), Some(1));
+        state.repo_groups[0].panes[0].0.status = PaneStatus::Waiting;
+        state.now = 104;
+        state.refresh_activity_data();
+        assert!(state.pane_task_progress(&id).is_none());
+        assert!(state.pane_inactive_since(&id).is_none());
+        state.repo_groups[0].panes[0].0.status = PaneStatus::Idle;
+        state.now = 105;
+        state.refresh_activity_data();
+        assert_eq!(state.pane_inactive_since(&id), Some(105));
+        assert!(state.pane_task_progress(&id).is_some());
+        assert!(state.pane_task_dismissed_total(&id).is_none());
     }
 
     #[test]
