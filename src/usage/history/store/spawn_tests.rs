@@ -112,6 +112,41 @@ fn late_root_observations_update_spawned_usage_without_granting_quota() {
 }
 
 #[test]
+fn property_spawned_usage_is_scoped_to_the_exact_root_and_turn() {
+    let other = "01a12ada-edfc-75a3-a451-d6312dd93d70";
+    let roots = [(ROOT, "a"), (ROOT, "b"), (other, "a"), (other, "b")];
+    let start = parse_timestamp(START).unwrap();
+    // Every subset of observed roots. All four children share a turn name
+    // and token counts, and each query resolves them in the same transaction.
+    for mask in 0..16 {
+        let (_temp, db) = replay(&[]);
+        let mut expected = Vec::new();
+        for (i, (session, turn)) in roots.iter().copied().enumerate() {
+            let child = format!("01a12ada-edfc-75a3-a451-d6312dd93d8{i}");
+            let mut lines = rollout();
+            lines[0]["payload"] = json!({"id":child, "parent_thread_id":session});
+            lines[2]["payload"]["thread_id"] = json!(child);
+            lines[2]["payload"]["session_id"] = json!(session);
+            lines[2]["payload"]["root_turn_id"] = json!(turn);
+            lines[3]["timestamp"] = json!(format!("2026-12-19T00:00:0{}Z", i + 3));
+            import(&db, &child, &lines);
+            let account = (mask & (1 << i) != 0).then(|| format!("account-{i}"));
+            if let Some(id) = &account {
+                observe(&db, session, turn, Some(id));
+            }
+            expected.push((start + 3 + i as i64, account));
+        }
+        let mut actual = Vec::new();
+        db.visit_records(start, start + 10, |record| {
+            actual.push((record.ts, record.codex.unwrap().account));
+        })
+        .unwrap();
+        actual.sort();
+        assert_eq!(actual, expected, "observed roots={mask:04b}");
+    }
+}
+
+#[test]
 fn direct_child_observations_override_the_root_even_when_unknown() {
     for account in [Some("plus"), None] {
         let (_temp, db) = replay(&rollout());

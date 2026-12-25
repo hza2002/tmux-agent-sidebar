@@ -72,6 +72,10 @@ CASES = {
     "6919535": "plugin_drift",
     "1d7aca0": "inert_notifications",
     "68d9037.seconds": "reset_precision",
+    "4dedd1a": "archived_claude_copies_count_once_per_distinct_message",
+    "4dedd1a.quota": "quota_requires_fresh_context_after_a_turn_change",
+    "4dedd1a.compaction": "compaction_pair_survives_only_matching_turn_checkpoints",
+    "4dedd1a.spawn": "spawned_usage_is_scoped_to_the_exact_root_and_turn",
 }
 
 # Older pins unavailable offline. Use the same locked baseline for both sides.
@@ -111,6 +115,13 @@ def adapt(rev, path, test):
         start = source.index("    fn fixture_git(")
         end = source.index("\n    #[test]", start)
         test = source[start:end] + "\n" + test
+    if rev == "4dedd1a^" and path.name == "spawn_tests.rs":
+        # The parent has the store fixtures but no spawn test module. Nest
+        # the rollout helpers under tests so they can use its private checkpoint.
+        fixtures = (ROOT / path).read_text().split("#[test]", 1)[0]
+        fixtures = fixtures.replace("use super::tests::checkpoint;", "use super::checkpoint;")
+        test = "    mod spawn_tests {\n" + fixtures + test + "\n}"
+        path = Path("src/usage/history/store.rs")
     if rev == "48249c2^":
         test = test.replace("worktree_path_for(&root, slug, None)", "worktree_path_for(&root, slug)")
     if rev == "9ccaf4e^":

@@ -1447,6 +1447,47 @@ mod tests {
     }
 
     #[test]
+    fn property_quota_requires_fresh_context_after_a_turn_change() {
+        let quota = json!({"type":"event_msg","timestamp":"2026-11-04T01:02:03Z",
+            "payload":{"type":"token_count","rate_limits":{
+                "primary":{"used_percent":10,"window_minutes":10080}}}})
+        .to_string();
+        let declared = |turn| {
+            let mut event = response();
+            event["payload"]["turn_id"] = turn;
+            event
+        };
+        let start = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        // Only a fresh turn_context can restore a revoked turn.
+        let changes = [
+            ("no turn", response(), true),
+            ("same turn", declared(json!("turn-a")), true),
+            ("different turn", declared(json!("turn-b")), false),
+            ("null turn", declared(Value::Null), false),
+            ("task start", start, false),
+        ];
+        for (a, first, keep_first) in &changes {
+            for (b, second, keep_second) in &changes {
+                let mut context = quota_context();
+                for event in [first, second] {
+                    quota_line(&event.to_string(), &mut context);
+                }
+                let observed = quota_line(&quota, &mut context).map(|q| q.turn);
+                assert_eq!(
+                    observed.as_deref(),
+                    (*keep_first && *keep_second).then_some("turn-a"),
+                    "{a} then {b}"
+                );
+                quota_line(
+                    r#"{"type":"turn_context","payload":{"turn_id":"turn-b"}}"#,
+                    &mut context,
+                );
+                assert_eq!(quota_line(&quota, &mut context).unwrap().turn, "turn-b");
+            }
+        }
+    }
+
+    #[test]
     fn quota_only_notifications_are_ephemeral_and_classified_by_duration() {
         let mut context = quota_context();
         let before = serde_json::to_string(&context).unwrap();
@@ -1699,6 +1740,35 @@ mod tests {
         assert_eq!(s.record.unwrap().tokens.total(), 110);
         assert_eq!(s.selected, 2);
     }
+
+    #[test]
+    fn property_compaction_pair_survives_only_matching_turn_checkpoints() {
+        let restart = |context: &Context| -> Context {
+            serde_json::from_str(&serde_json::to_string(context).unwrap()).unwrap()
+        };
+        for declared in [Some("t"), Some("next"), None] {
+            for incoming in ["t", "next"] {
+                let mut c = context();
+                let mut event = response();
+                event["payload"]["turn_id"] = json!(declared);
+                let original = codex(event, 10, &mut c).remove(0);
+                codex(marker(), 20, &mut c);
+                for repeat in 1..=3 {
+                    c = restart(&c);
+                    let turn = json!({"type":"turn_context","payload":{"turn_id":incoming}});
+                    codex(turn, 20 + repeat, &mut c);
+                    let token_count = count(usage(100, 10), usage(100, 10));
+                    let entry = codex(token_count, 30, &mut restart(&c)).remove(0);
+                    assert_eq!(
+                        entry.key == original.key,
+                        declared == Some(incoming),
+                        "declared={declared:?} incoming={incoming} repeat={repeat}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn response_after_count_exposes_prior_event_alias() {
         let mut c = context();

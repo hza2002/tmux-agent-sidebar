@@ -1,11 +1,58 @@
-# Regression properties at `a8f07b0`
+# Regression properties
+
+## Usage follow-up at `86d84a2`
+
+The Rust runner now maps 64 properties to 56 commits. Of 376 non-merge
+subjects at this revision, 68 start with `fix` (case insensitive) and 51 have a mapped property
+(75%). The 17 unmatched subjects below are unchanged. This follow-up replayed
+only the four new Rust properties. The weekly script first shipped in
+`86d84a2`, so its separate Python suite uses that revision as the pre-fix control.
+
+| Rust case | Inputs | First failed assertion on `0ccd031` |
+| --- | ---: | --- |
+| `4dedd1a` | 27 triples of message variants | Three sessions in a SQLite backup yielded three copies of the same 10 output tokens. |
+| `4dedd1a.quota` | 25 pairs of turn signals | A response for another turn left quota attached to turn A. |
+| `4dedd1a.compaction` | 18 turn and checkpoint combinations | A matching turn context broke the link between a compaction and its count. |
+| `4dedd1a.spawn` | 16 subsets of four root session and turn pairs | The first observed root left its child unassigned. |
+
+On macOS, the locked offline replay confirmed all four assertion failures
+on `0ccd031` and all four passes on `4dedd1a`. The tests also passed in the
+candidate tree. The parent needed the rollout fixture inside its private
+store tests. To reproduce the checks from the repository root, run
+
+```sh
+python3 scripts/replay-properties.py 4dedd1a 4dedd1a.quota 4dedd1a.compaction 4dedd1a.spawn
+./scripts/verify.sh full
+```
+
+Python 3.14.4 reproduced 56 assertion failures on the unmodified script at
+`86d84a2`. These comprised 49 of 196 ordered window pairs, 6 of 18 signed
+change cases and one mixed six-reading archive batch. In a separate SQLite
+check, a list-valued plan caused the old script to roll back all six readings.
+The working tree script preserved all six after source deletion and passed
+all 11 Python tests. To reproduce the assertion failures, run the following
+subshell (expected exit 1), then run `python3 -B tests/weekly_usage_test.py`.
+All ledger rows and rollout bytes are synthetic.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  git archive 86d84a2 -- scripts/weekly_usage.py tests/weekly_usage_test.py | tar -xf - -C "$tmp"
+  cp tests/weekly_usage_test.py "$tmp/tests/"
+  HOME="$tmp" XDG_DATA_HOME="$tmp/data" python3 -B "$tmp/tests/weekly_usage_test.py"
+)
+```
+
+## Original audit at `a8f07b0`
 
 The audit found **60 properties across 55 historical changes**. Each property
 failed on the change's first parent, passed on the change and passed against
 the current production code. The 60 parent failures comprised 59 assertion
 failures and one reproduced subtraction overflow in the Git header.
 
-## Coverage and limits
+### Coverage and limits
 
 The base has 376 reachable commits, including 357 non-merges. A reproducible
 inventory is the 67 non-merge subjects starting with `fix`, case insensitive.
@@ -39,7 +86,7 @@ counts remain outside that test. `402d120` covers the setup path, and
 desktop command records. Real-server lifecycle checks remain a separate
 part of [repository verification](verification.md).
 
-## Reproduction
+### Reproduction
 
 The audit used macOS, Rust 1.98.0, Git 2.56.1 and Python 3.14.7. The complete
 replay requires macOS for `374d91a`, local Git history and cached Cargo
@@ -72,7 +119,7 @@ repository root with the existing toolchain on PATH.
 )
 ```
 
-## What the replay measures
+### What the replay measures
 
 [The runner](../../scripts/replay-properties.py) extracts each test from
 this tree and adds it to private `git archive` copies. In those copies it
@@ -93,7 +140,7 @@ older pins or test dependencies were unavailable offline. Those replays
 isolate historical source behavior under the baseline dependencies. They
 cannot establish behavior with the original dependency graph.
 
-## Observed parent failures
+### Observed parent failures
 
 The case key names the fixing commit. A suffix selects a second or third
 property for that commit. The runner maps each key to the Rust test.

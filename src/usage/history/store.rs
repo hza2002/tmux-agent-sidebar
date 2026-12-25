@@ -255,6 +255,56 @@ mod tests {
     }
 
     #[test]
+    fn property_archived_claude_copies_count_once_per_distinct_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::open_writer(&temp.path().join("usage.sqlite3")).unwrap();
+        // Three sessions per second. A and B differ only in fractional time,
+        // A and C only in the split of the same 110 tokens.
+        let variants = [("123", 10), ("124", 10), ("123", 20)];
+        let orders = (0..27).map(|n| [n / 9, n / 3 % 3, n % 3]);
+        for (second, order) in orders.clone().enumerate() {
+            for (index, variant) in order.into_iter().enumerate() {
+                let (fraction, output) = variants[variant];
+                let session = format!("s-{second}-{index}");
+                let path = temp.path().join(format!("{session}.jsonl"));
+                let line = json!({
+                    "timestamp":format!("2026-10-26T01:02:{second:02}.{fraction}Z"),
+                    "sessionId":session, "cwd":"/work",
+                    "message":{"id":"00000000-0000-4000-8000-000000000001","model":"deepseek-flash",
+                        "usage":{"input_tokens":110-output,"output_tokens":output}}
+                })
+                .to_string();
+                let entries =
+                    evidence::parse_line(Source::Claude, &line, &path, 0, &mut Context::default())
+                        .unwrap();
+                db.apply_batch(&path, None, &entries, &checkpoint(line.len() as u64), &[])
+                    .unwrap();
+            }
+        }
+        let backup = temp.path().join("backup.sqlite3");
+        db.backup(&backup).unwrap();
+        let reader = Store::open_reader(&backup).unwrap();
+        let start = crate::usage::parse_timestamp("2026-10-26T01:02:00Z").unwrap();
+        for (second, order) in orders.enumerate() {
+            let ts = start + second as i64;
+            assert_eq!(reader.records(ts, ts + 1).unwrap().len(), 3);
+            let mut expected: Vec<_> = variants
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| order.contains(i))
+                .map(|(_, (_, output))| *output)
+                .collect();
+            let mut actual = Vec::new();
+            reader
+                .visit_records(ts, ts + 1, |r| actual.push(r.tokens.output))
+                .unwrap();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "session variants={order:?}");
+        }
+    }
+
+    #[test]
     fn unmatched_response_evidence_is_status_only_not_history_failure() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open_writer(&temp.path().join("usage.sqlite3")).unwrap();
