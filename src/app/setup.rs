@@ -21,11 +21,6 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
     state.quota.kimi_enabled = ui::quota_kimi_enabled_from_options(&options);
     state.band_enabled = ui::band_enabled_from_options(&options);
     state.notices.hook_check_agents = crate::state::hook_check_agents_from_options(&options);
-    state.refresh_mode = crate::state::RefreshMode::from_option(
-        options
-            .get(crate::tmux::SIDEBAR_REFRESH_MODE)
-            .map(String::as_str),
-    );
     state.global.apply_all(&options);
 
     // Resolve the installed Claude Code plugin status only when Claude

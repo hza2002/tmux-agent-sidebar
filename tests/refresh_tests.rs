@@ -5,14 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use tmux_agent_sidebar::state::{AppState, RefreshMode};
-
-const MODES: [RefreshMode; 4] = [
-    RefreshMode::Legacy,
-    RefreshMode::Snapshot,
-    RefreshMode::Focus,
-    RefreshMode::Parallel,
-];
+use tmux_agent_sidebar::state::AppState;
 
 fn script(path: &Path, body: &str) {
     let count = r#"if [ -f calls ]; then echo "${0##*/}" >> calls; fi"#;
@@ -85,9 +78,8 @@ esac"#,
     assert!(!root.join("unexpected").exists());
 }
 
-fn state(mode: RefreshMode) -> AppState {
+fn fixture_state() -> AppState {
     let mut state = AppState::new("%0".into());
-    state.refresh_mode = mode;
     state.quota_enabled = false;
     state
 }
@@ -119,33 +111,24 @@ fn row_fields(id: usize, active: bool, window_active: bool, repo: &str) -> Vec<S
 fn refresh_focus() {
     isolated("refresh_focus", || {
         fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
-        for mode in MODES {
-            let mut state = state(mode);
-            for (focused, active) in [(false, true), (true, true), (false, false)] {
-                fs::write(
-                    "sidebar",
-                    format!("{} {} 28 24", u8::from(focused), u8::from(active)),
-                )
-                .unwrap();
-                fs::write(
-                    "panes",
-                    [row(0, focused, active, ""), row(1, !focused, active, "")].join("\n"),
-                )
-                .unwrap();
-                fs::write("reads", "").unwrap();
-                assert_eq!(state.refresh(), active);
-                assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
-                assert_eq!(state.focus_state.sidebar_focused, focused);
-                assert!(state.repo_groups.is_empty());
-                let expected = if matches!(mode, RefreshMode::Focus | RefreshMode::Parallel) {
-                    "list-panes -a\n"
-                } else if active && !focused {
-                    "display-message -t\nlist-panes -a\nlist-panes -t\n"
-                } else {
-                    "display-message -t\nlist-panes -a\n"
-                };
-                assert_eq!(fs::read_to_string("reads").unwrap(), expected);
-            }
+        let mut state = fixture_state();
+        for (focused, active) in [(false, true), (true, true), (false, false)] {
+            fs::write(
+                "sidebar",
+                format!("{} {} 28 24", u8::from(focused), u8::from(active)),
+            )
+            .unwrap();
+            fs::write(
+                "panes",
+                [row(0, focused, active, ""), row(1, !focused, active, "")].join("\n"),
+            )
+            .unwrap();
+            fs::write("reads", "").unwrap();
+            assert_eq!(state.refresh(), active);
+            assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
+            assert_eq!(state.focus_state.sidebar_focused, focused);
+            assert!(state.repo_groups.is_empty());
+            assert_eq!(fs::read_to_string("reads").unwrap(), "list-panes -a\n");
         }
         // Linked windows can disagree about window_active. A malformed row
         // or missing sidebar must not turn a partial inventory into a guess.
@@ -159,7 +142,7 @@ fn refresh_focus() {
         ] {
             fs::write("panes", panes).unwrap();
             fs::write("reads", "").unwrap();
-            let mut state = state(RefreshMode::Focus);
+            let mut state = fixture_state();
             assert!(state.refresh());
             assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
             assert_eq!(
@@ -169,7 +152,7 @@ fn refresh_focus() {
         }
         fs::remove_file("panes").unwrap();
         fs::write("reads", "").unwrap();
-        assert!(state(RefreshMode::Focus).refresh());
+        assert!(fixture_state().refresh());
         assert_eq!(
             fs::read_to_string("reads").unwrap(),
             "list-panes -a\ndisplay-message -t\n"
@@ -199,11 +182,9 @@ fn refresh_rechecks_focus_before_reviewing_or_parking_replies() {
                     .join("\n"),
                 )
                 .unwrap();
-                for mode in [RefreshMode::Focus, RefreshMode::Parallel] {
-                    let mut state = state(mode);
-                    assert!(state.refresh());
-                    assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%2"));
-                }
+                let mut state = fixture_state();
+                assert!(state.refresh());
+                assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%2"));
             }
         },
     );
@@ -249,23 +230,21 @@ fn refresh_shares_git_queries_only_within_each_worktree() {
                 dir
             });
             script(Path::new("git"), r#"PATH=${PATH#*:} exec git "$@""#);
-            for mode in MODES {
-                fs::write("calls", "").unwrap();
-                let mut state = state(mode);
-                assert!(state.refresh());
-                let calls = fs::read_to_string("calls").unwrap();
-                assert_eq!(calls.lines().filter(|line| *line == "git").count(), 2);
-                assert_eq!(state.repo_groups.len(), 1);
-                let panes = &state.repo_groups[0].panes;
-                assert_eq!(panes.len(), 16);
-                for (pane, git) in panes {
-                    let linked = pane.path.contains("/linked/");
-                    assert_eq!(git.is_worktree, linked);
-                    assert_eq!(
-                        git.branch.as_deref(),
-                        Some(if linked { "topic" } else { "main" })
-                    );
-                }
+            fs::write("calls", "").unwrap();
+            let mut state = fixture_state();
+            assert!(state.refresh());
+            let calls = fs::read_to_string("calls").unwrap();
+            assert_eq!(calls.lines().filter(|line| *line == "git").count(), 2);
+            assert_eq!(state.repo_groups.len(), 1);
+            let panes = &state.repo_groups[0].panes;
+            assert_eq!(panes.len(), 16);
+            for (pane, git) in panes {
+                let linked = pane.path.contains("/linked/");
+                assert_eq!(git.is_worktree, linked);
+                assert_eq!(
+                    git.branch.as_deref(),
+                    Some(if linked { "topic" } else { "main" })
+                );
             }
         },
     );
@@ -363,71 +342,63 @@ fn measure(panes: usize, repos: usize, paths: usize, tick: Tick) {
     );
     let scan = matches!(tick, Tick::PortScan);
     let input = matches!(tick, Tick::Input(_));
-    let mut runs = MODES.map(|mode| (state(mode), Vec::new(), Vec::new(), [0; 4]));
+    let mut state = fixture_state();
+    let mut times = Vec::new();
+    let mut waits = Vec::new();
+    let mut counts = [0; 4];
     let mut expected = None;
     for round in 0..44 {
-        for (state, times, waits, counts) in &mut runs {
-            if round == 0 {
-                fs::write("calls", "").unwrap();
-            }
-            let (elapsed, wait) = refresh_sample(state, tick);
-            if round == 0 {
-                let calls = fs::read_to_string("calls").unwrap();
-                *counts = ["tmux", "ps", "lsof", "git"]
-                    .map(|tool| calls.lines().filter(|line| *line == tool).count());
-                let probes = match state.refresh_mode {
-                    RefreshMode::Legacy | RefreshMode::Snapshot => 3,
-                    _ => 1,
-                };
-                assert_eq!(*counts, [probes, 1, usize::from(scan), paths]);
-                fs::remove_file("calls").unwrap();
-            }
-            assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
-            assert_eq!(state.repo_groups.len(), repos);
-            let all = state.repo_groups.iter().flat_map(|g| &g.panes);
-            assert_eq!(all.clone().count(), panes);
-            assert!(all.clone().all(|(_, git)| git.repo_root.is_some()));
-            assert_eq!(
-                all.filter(|(_, git)| git.is_worktree).count(),
-                paths - repos
-            );
-            if scan {
-                assert_eq!(state.pane_ports("%1"), Some([3000].as_slice()));
-            }
-            assert_eq!(
-                expected.get_or_insert_with(|| state.repo_groups.clone()),
-                &state.repo_groups
-            );
-            if round >= 4 {
-                times.push(elapsed);
-                waits.extend(wait);
-            }
+        if round == 0 {
+            fs::write("calls", "").unwrap();
+        }
+        let (elapsed, wait) = refresh_sample(&mut state, tick);
+        if round == 0 {
+            let calls = fs::read_to_string("calls").unwrap();
+            counts = ["tmux", "ps", "lsof", "git"]
+                .map(|tool| calls.lines().filter(|line| *line == tool).count());
+            assert_eq!(counts, [1, 1, usize::from(scan), paths]);
+            fs::remove_file("calls").unwrap();
+        }
+        assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
+        assert_eq!(state.repo_groups.len(), repos);
+        let all = state.repo_groups.iter().flat_map(|g| &g.panes);
+        assert_eq!(all.clone().count(), panes);
+        assert!(all.clone().all(|(_, git)| git.repo_root.is_some()));
+        assert_eq!(
+            all.filter(|(_, git)| git.is_worktree).count(),
+            paths - repos
+        );
+        if scan {
+            assert_eq!(state.pane_ports("%1"), Some([3000].as_slice()));
+        }
+        assert_eq!(
+            expected.get_or_insert_with(|| state.repo_groups.clone()),
+            &state.repo_groups
+        );
+        if round >= 4 {
+            times.push(elapsed);
+            waits.extend(wait);
         }
         if round == 0 && !input {
             fs::remove_file("git").unwrap();
         }
-        runs.rotate_left(1);
     }
     if input {
         fs::remove_file("git").unwrap();
     }
-    for (state, mut times, mut waits, counts) in runs {
-        let wait = if input {
-            assert!(!waits.is_empty(), "no inputs during refresh");
-            format!(" queue_to_selection {}", percentiles(&mut waits))
-        } else {
-            String::new()
-        };
-        println!(
-            "{:?} {tick:?} panes={panes} repos={repos} paths={paths} tmux/ps/lsof/git={counts:?} refresh {}{wait}",
-            state.refresh_mode,
-            percentiles(&mut times)
-        );
-    }
+    let wait = if input {
+        assert!(!waits.is_empty(), "no inputs during refresh");
+        format!(" queue_to_selection {}", percentiles(&mut waits))
+    } else {
+        String::new()
+    };
+    println!(
+        "{tick:?} panes={panes} repos={repos} paths={paths} tmux/ps/lsof/git={counts:?} refresh {}{wait}",
+        percentiles(&mut times)
+    );
 }
 
 fn benchmark_fixture() {
-    assert_eq!(RefreshMode::default(), RefreshMode::Parallel);
     for id in 0..16 {
         let dir = format!("repo{id}");
         fs::create_dir(&dir).unwrap();

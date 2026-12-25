@@ -1007,7 +1007,6 @@ fn sidebar_width_config_reload_installs_one_working_observer() {
     for option in [
         "@sidebar_auto_create",
         "@sidebar_key",
-        "@sidebar_key_all",
         "@sidebar_close_key",
         "@sidebar_quota",
     ] {

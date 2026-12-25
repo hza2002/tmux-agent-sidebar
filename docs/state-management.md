@@ -109,7 +109,6 @@ Per-pane file-based state:
 
 | Field | Update Frequency | Description |
 |-------|-----------------|-------------|
-| `refresh_mode` | Once at startup | Global option `@sidebar_refresh_mode` selects a [refresh stage](decisions/2026-12-19-refresh-snapshot.md). Unset and unknown values use `parallel`. Set `legacy` for rollback. |
 | `repo_groups` | Every 1s | Panes grouped by git repo root and ordered by workflow tier: urgent, unread completion, active work, reviewed/parked. Each tier is newest-first. |
 | `focus_state.focused_pane_id`, `focus_state.focused_pane_path` | Every 1s and on tmux focus signals | Last observed active pane and working directory in the sidebar's window. Includes plain shell panes and is retained while the sidebar has focus |
 | `focus_state.sidebar_focused` | Every 1s | Whether sidebar pane itself has focus |

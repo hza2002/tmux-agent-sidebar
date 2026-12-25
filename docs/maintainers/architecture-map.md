@@ -82,10 +82,9 @@ Update `docs/state-management.md` when scope or cadence changes.
 ### `src/tmux/query.rs`
 
 Owns the single bulk tmux query and conversion into typed pane/session data.
-The [staged refresh](../decisions/2026-12-19-refresh-snapshot.md) shares one
-decoded inventory among title observation, binding validation and grouping
-into sessions. The legacy rollout path shares the same validation rules.
-In `focus` and `parallel` modes the unfiltered rows also supply window and active pane
+The [refresh loop](../decisions/2026-12-19-refresh-snapshot.md) decodes each
+row once for title observation, binding validation and session grouping.
+Unfiltered rows also supply window and active pane
 observations. Ambiguous, incomplete and linked inventories retain targeted
 probes. Windows with ready or reviewing replies also recheck focus after
 process discovery. The active path for Git is always the raw pane path.

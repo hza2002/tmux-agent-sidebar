@@ -747,10 +747,6 @@ fn mark_sidebar_owned(client: &impl TmuxClient, sidebar_pane: &str) -> Result<()
     Ok(())
 }
 
-pub(crate) fn cmd_toggle_all(args: &[String]) -> i32 {
-    cmd_toggle(args)
-}
-
 pub(crate) fn cmd_restart_sidebars(_args: &[String]) -> i32 {
     report("restart-sidebars", restart_command())
 }

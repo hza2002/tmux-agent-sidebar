@@ -8,27 +8,6 @@ use crate::tmux::{self, PaneStatus, SessionInfo};
 
 use super::{AppState, PaneRuntimeState};
 
-/// Cumulative rollout stages, selected once at sidebar startup.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum RefreshMode {
-    Legacy,
-    Snapshot,
-    Focus,
-    #[default]
-    Parallel,
-}
-
-impl RefreshMode {
-    pub(crate) fn from_option(value: Option<&str>) -> Self {
-        match value {
-            Some("snapshot") => Self::Snapshot,
-            Some("focus") => Self::Focus,
-            Some("legacy") => Self::Legacy,
-            _ => Self::default(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskProgressDecision {
     Clear,
@@ -107,8 +86,7 @@ impl AppState {
             },
         );
         self.focus_state.sidebar_focused = sidebar_focused;
-        self.repo_groups =
-            crate::group::group_for_refresh(&sessions, self.refresh_mode == RefreshMode::Parallel);
+        self.repo_groups = crate::group::group_panes_by_repo(&sessions);
         // Fresh query panes have no file-scanned title. Reapply the cached map
         // every snapshot, not just once after each 10-second scan.
         self.refresh_session_names();
@@ -250,18 +228,11 @@ impl AppState {
     /// Returns whether the sidebar's window is the active tmux window.
     pub fn refresh(&mut self) -> bool {
         self.refresh_now();
-        let probe = || tmux::SidebarFocus::probe(&self.tmux_pane);
-        let (query, initial) = match self.refresh_mode {
-            RefreshMode::Legacy => (tmux::InventoryQuery::Legacy, Some(probe())),
-            RefreshMode::Snapshot => (tmux::InventoryQuery::Snapshot, Some(probe())),
-            RefreshMode::Focus | RefreshMode::Parallel => {
-                (tmux::InventoryQuery::Focus(&self.tmux_pane), None)
-            }
-        };
-        let mut inventory = tmux::query_inventory(query);
-        let mut focus = initial
-            .or_else(|| inventory.as_mut()?.focus.take())
-            .unwrap_or_else(probe);
+        let mut inventory = tmux::query_inventory(Some(&self.tmux_pane));
+        let mut focus = inventory
+            .as_mut()
+            .and_then(|i| i.focus.take())
+            .unwrap_or_else(|| tmux::SidebarFocus::probe(&self.tmux_pane));
         if let Some(inventory) = inventory {
             let mut sessions = inventory.sessions;
             let mut process_snapshot = inventory.processes;
@@ -604,26 +575,6 @@ mod tests {
     use super::*;
     use crate::tmux::{AgentType, PaneInfo, PaneStatus, SessionInfo, WindowInfo, test_pane};
 
-    #[test]
-    fn refresh_defaults_to_parallel_and_allows_rollback() {
-        assert_eq!(RefreshMode::from_option(Some("focus")), RefreshMode::Focus);
-        assert_eq!(
-            RefreshMode::from_option(Some("parallel")),
-            RefreshMode::Parallel
-        );
-        assert_eq!(
-            RefreshMode::from_option(Some("legacy")),
-            RefreshMode::Legacy
-        );
-        for value in [None, Some(""), Some("snapshots")] {
-            assert_eq!(RefreshMode::from_option(value), RefreshMode::Parallel);
-        }
-        assert_eq!(
-            RefreshMode::from_option(Some("snapshot")),
-            RefreshMode::Snapshot
-        );
-    }
-
     fn test_session(panes: Vec<PaneInfo>) -> Vec<SessionInfo> {
         vec![SessionInfo {
             session_name: "main".into(),
@@ -655,7 +606,6 @@ mod tests {
     fn snapshot_focus_drives_response_review_and_retains_the_raw_git_target() {
         let _guard = tmux::test_mock::install();
         let mut state = AppState::new("%0".into());
-        state.refresh_mode = RefreshMode::Focus;
         let mut pane = test_pane("%1");
         pane.pane_active = true;
         pane.status = PaneStatus::Waiting;

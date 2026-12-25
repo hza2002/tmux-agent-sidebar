@@ -10,12 +10,10 @@ Most options must be set **before** loading the plugin in your `tmux.conf`. Colo
 | Option                           | Default | Description                                                                             |
 | -------------------------------- | ------- | --------------------------------------------------------------------------------------- |
 | `@sidebar_key`                   | `A`     | Prefix-triggered keybinding to open, summon, focus, or close the singleton sidebar; `off` disables it |
-| `@sidebar_key_all`               | `off`   | Legacy alias keybinding for the singleton toggle; `off` disables it                       |
 | `@sidebar_close_key`             | `M-A`   | Prefix-triggered keybinding that closes the singleton sidebar from any pane; empty or `off` disables it |
 | `@sidebar_width`                 | `35`    | Target width in columns or as a percentage; applied at slot creation and after window-size changes                |
 | `@sidebar_position`              | `left`  | Initial placement (`left` or `right`) when creating a sidebar slot                      |
 | `@sidebar_idle_collapsed`        | `off`   | Remembered global idle-fold mode, toggled with `z`; read on startup and focus synchronization |
-| `@sidebar_refresh_mode` | `parallel` | Resolve up to four Git lookups concurrently. `focus` uses serial Git. Both reuse bulk focus unless replies or ambiguous rows require a fresh probe. `snapshot` always probes focus separately. `legacy` restores the original query path. Restart the sidebar after changing this option. |
 | `@sidebar_bottom_height`         | `0`     | Bottom panel height in lines (`0` hides it)                                              |
 | `@sidebar_auto_create`           | `off`   | Create the singleton sidebar when a new window opens and none exists (set `on` to enable) |
 | `@sidebar_auto_create_delay`     | `0`     | Seconds to defer auto-create after a window opens, so a declaratively-built window (e.g. tmuxinator's `select-layout`) finishes before the sidebar pane is injected; accepts fractional seconds. `0` keeps the create synchronous |

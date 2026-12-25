@@ -220,7 +220,6 @@ fn worktree_key(path: &str) -> Option<PathBuf> {
 /// multiple workers finish out of order. Hook overrides belong to panes.
 fn repo_facts(
     sessions: &[SessionInfo],
-    parallel: bool,
     resolve: impl Fn(&str) -> PaneGitInfo + Sync,
 ) -> IndexMap<&str, PaneGitInfo> {
     let mut facts = IndexMap::new();
@@ -254,7 +253,7 @@ fn repo_facts(
         }
         jobs.push((path, info));
     }
-    resolve_paths(jobs, parallel, &resolve);
+    resolve_paths(jobs, &resolve);
     for (path, first) in aliases {
         facts[path] = if facts[first].repo_root.is_some() {
             facts[first].clone()
@@ -267,11 +266,10 @@ fn repo_facts(
 
 fn resolve_paths(
     jobs: Vec<(&str, &mut PaneGitInfo)>,
-    parallel: bool,
     resolve: &(impl Fn(&str) -> PaneGitInfo + Sync),
 ) {
     let workers = jobs.len().min(4);
-    if !parallel || workers < 2 {
+    if workers < 2 {
         for (path, info) in jobs {
             *info = resolve(path);
         }
@@ -300,11 +298,7 @@ fn resolve_paths(
 }
 
 pub fn group_panes_by_repo(sessions: &[SessionInfo]) -> Vec<RepoGroup> {
-    group_for_refresh(sessions, false)
-}
-
-pub(crate) fn group_for_refresh(sessions: &[SessionInfo], parallel: bool) -> Vec<RepoGroup> {
-    let facts = repo_facts(sessions, parallel, resolve_pane_git_info);
+    let facts = repo_facts(sessions, resolve_pane_git_info);
     group_with_facts(sessions, &facts)
 }
 
@@ -532,7 +526,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
-        let facts = repo_facts(&sessions, true, |path| {
+        let facts = repo_facts(&sessions, |path| {
             calls.fetch_add(1, SeqCst);
             peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
             std::thread::yield_now();
@@ -570,9 +564,9 @@ mod tests {
             ],
             true,
         )])];
-        let refresh = |parallel, lookups| {
+        let refresh = |lookups| {
             let calls = AtomicUsize::new(0);
-            let facts = repo_facts(&sessions, parallel, |path| {
+            let facts = repo_facts(&sessions, |path| {
                 calls.fetch_add(1, Relaxed);
                 resolve_pane_git_info(path)
             });
@@ -582,14 +576,14 @@ mod tests {
             assert_eq!(facts[src], facts[child]);
             facts
         };
-        for parallel in [false, true] {
-            let facts = refresh(parallel, 1);
+        {
+            let facts = refresh(1);
             assert_eq!(facts[src], facts[main]);
         }
 
         fixture_git(&nested, &["init", "-q", "-b", "initial"]);
-        for parallel in [false, true] {
-            let facts = refresh(parallel, 2);
+        {
+            let facts = refresh(2);
             assert_eq!(facts[src].repo_root.as_deref(), Some(child));
             assert_eq!(facts[src].branch, None);
             assert!(!facts[src].is_worktree);
@@ -649,8 +643,7 @@ mod tests {
         )])];
         for branch in ["first", "second"] {
             fixture_git(repo.path(), &["checkout", "-qb", branch]);
-            let groups = group_for_refresh(&sessions, true);
-            assert_eq!(groups, group_panes_by_repo(&sessions));
+            let groups = group_panes_by_repo(&sessions);
             let panes = &groups.iter().find(|g| g.panes.len() == 4).unwrap().panes;
             assert_eq!(panes[0].1.worktree_name.as_deref(), Some("hook"));
             assert_eq!(panes[0].1.branch.as_deref(), Some("override"));

@@ -199,22 +199,6 @@ fn binding_valid(fields: &[String], processes: Option<&ProcessSnapshot>) -> bool
         })
 }
 
-/// The new title check is pure. Only explicitly routed projections participate.
-fn reject_stale_codex_bindings(
-    output: &str,
-    processes: Option<&ProcessSnapshot>,
-) -> (String, Vec<StaleCodexBinding>) {
-    let mut kept = Vec::new();
-    let mut stale = Vec::new();
-    for line in output.lines() {
-        let parts = split_tmux_fields(line, '|');
-        if keep_binding(&parts, processes, &mut stale) {
-            kept.push(line);
-        }
-    }
-    (kept.join("\n"), stale)
-}
-
 fn keep_binding(
     parts: &[String],
     processes: Option<&ProcessSnapshot>,
@@ -317,16 +301,9 @@ fn cleanup_context_unchanged(candidate: &StaleCodexBinding, fields: &[String]) -
 /// (plus one optional `ps` call for process-backed agent checks), instead of
 /// N+1 subprocess invocations.
 pub fn query_sessions() -> Vec<SessionInfo> {
-    query_inventory(InventoryQuery::Legacy)
+    query_inventory(None)
         .map(|inventory| inventory.sessions)
         .unwrap_or_default()
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum InventoryQuery<'a> {
-    Legacy,
-    Snapshot,
-    Focus(&'a str),
 }
 
 #[derive(Debug, PartialEq)]
@@ -417,13 +394,13 @@ pub(crate) struct PaneInventory {
     pub(crate) titles: CodexTitleObservation,
 }
 
-pub(crate) fn query_inventory(query: InventoryQuery<'_>) -> Option<PaneInventory> {
+pub(crate) fn query_inventory(sidebar: Option<&str>) -> Option<PaneInventory> {
     let output = run_tmux(&["list-panes", "-a", "-F", &pane_format()])?;
     let processes = ProcessSnapshot::scan();
     let (sessions, titles, focus) = project_inventory(
         &output,
         processes.as_ref(),
-        query,
+        sidebar,
         cleanup_stale_codex_binding,
     );
     Some(PaneInventory {
@@ -441,31 +418,17 @@ fn decode_rows(output: &str) -> impl Iterator<Item = Vec<String>> {
 fn project_inventory(
     output: &str,
     processes: Option<&ProcessSnapshot>,
-    query: InventoryQuery<'_>,
+    sidebar: Option<&str>,
     cleanup: impl FnMut(&StaleCodexBinding),
 ) -> (
     Vec<SessionInfo>,
     CodexTitleObservation,
     Option<SidebarFocus>,
 ) {
-    if matches!(query, InventoryQuery::Legacy) {
-        let titles = codex_title_unavailable(decode_rows(output), processes);
-        let (kept, stale) = reject_stale_codex_bindings(output, processes);
-        stale.iter().for_each(cleanup);
-        return (
-            finalize_sessions(build_session_hierarchy(decode_rows(&kept), processes)),
-            titles,
-            None,
-        );
-    }
-
     // Observe even unregistered clients. Reject routed bindings before PID
     // deduplication, and finish their guarded cleanup before pane parsing.
     let mut rows: Vec<_> = decode_rows(output).collect();
-    let focus = match query {
-        InventoryQuery::Focus(sidebar) => SidebarFocus::from_rows(&rows, sidebar),
-        _ => None,
-    };
+    let focus = sidebar.and_then(|id| SidebarFocus::from_rows(&rows, id));
     let titles = codex_title_unavailable(rows.iter(), processes);
     let mut stale = Vec::new();
     rows.retain(|row| keep_binding(row, processes, &mut stale));
@@ -1733,12 +1696,20 @@ mod tests {
         let old = routed_line("another title", "title-v1");
         let legacy = routed_line("another title", "");
         let valid = routed_line(ROUTED_ID, "title-v1");
-        let (kept, stale) =
-            reject_stale_codex_bindings(&format!("{old}\n{legacy}\n{valid}"), Some(&processes));
+        let mut stale = Vec::new();
+        for (line, expected) in [(&old, false), (&legacy, true), (&valid, true)] {
+            assert_eq!(
+                keep_binding(&split_tmux_fields(line, '|'), Some(&processes), &mut stale),
+                expected
+            );
+        }
         assert_eq!(stale.len(), 1);
-        assert_eq!(kept, format!("{legacy}\n{valid}"));
-        let (hidden, cleanup) = reject_stale_codex_bindings(&valid, None);
-        assert!(hidden.is_empty());
+        let mut cleanup = Vec::new();
+        assert!(!keep_binding(
+            &split_tmux_fields(&valid, '|'),
+            None,
+            &mut cleanup
+        ));
         assert!(
             cleanup.is_empty(),
             "failed process scan must not clear durable state"
@@ -1758,9 +1729,7 @@ mod tests {
         stale[21] = "/hook".into();
         let input = format!("{}\n{}", stale.join("|"), sidebar.join("|"));
         let (sessions, _, focus) =
-            project_inventory(&input, None, InventoryQuery::Focus("%0"), |_| {
-                panic!("missing ps")
-            });
+            project_inventory(&input, None, Some("%0"), |_| panic!("missing ps"));
         assert!(sessions.is_empty());
         assert_eq!(
             focus.unwrap().active_pane,
@@ -1778,7 +1747,7 @@ mod tests {
     }
 
     #[test]
-    fn inventory_matches_legacy_before_and_after_binding_rejection() {
+    fn inventory_observes_titles_before_binding_rejection_and_deduplicates_panes() {
         let valid = routed_line(ROUTED_ID, "title-v1");
         let escaped = make_full_pane_line("other", 0).replace("/tmp", r"/repo\ with\ \|\\pipe");
         let input = [
@@ -1792,15 +1761,9 @@ mod tests {
         ]
         .join("\n");
         for processes in [Some(&routed_processes()), None] {
-            let run = |query| {
-                let mut stale = Vec::new();
-                let projection =
-                    project_inventory(&input, processes, query, |row| stale.push(row.clone()));
-                (projection, stale)
-            };
-            let result = run(InventoryQuery::Snapshot);
-            assert_eq!(result, run(InventoryQuery::Legacy));
-            let ((sessions, titles, _), stale) = result;
+            let mut stale = Vec::new();
+            let (sessions, titles, _) =
+                project_inventory(&input, processes, None, |row| stale.push(row.clone()));
             assert_eq!(titles.unavailable, processes.is_some());
             assert_eq!(stale.len(), usize::from(processes.is_some()));
             assert_eq!(sessions.len(), if processes.is_some() { 2 } else { 1 });
@@ -1828,43 +1791,32 @@ mod tests {
             output.push('\n');
         }
         let processes = ProcessSnapshot::from_ps_output(&ps);
-        let run = |once| {
-            project_inventory(
-                &output,
-                Some(&processes),
-                if once {
-                    InventoryQuery::Snapshot
-                } else {
-                    InventoryQuery::Legacy
-                },
-                |_| panic!("stale"),
-            )
-        };
-        assert_eq!(run(false), run(true));
-        assert_eq!(run(true).0[0].windows[0].panes.len(), 256);
-        let mut times = [Vec::new(), Vec::new()];
+        let run = || project_inventory(&output, Some(&processes), None, |_| panic!("stale"));
+        assert_eq!(run().0[0].windows[0].panes.len(), 256);
+        let mut samples = Vec::new();
         for round in 0..110 {
-            for once in [round % 2 == 0, round % 2 != 0] {
-                let start = Instant::now();
-                black_box(run(once));
-                if round >= 10 {
-                    times[usize::from(once)].push(start.elapsed());
-                }
+            let start = Instant::now();
+            black_box(run());
+            if round >= 10 {
+                samples.push(start.elapsed());
             }
         }
-        for (mode, mut samples) in ["legacy", "snapshot"].into_iter().zip(times) {
-            samples.sort_unstable();
-            println!(
-                "{mode} rows=256 n=100 median={:?} p95={:?}",
-                samples[49], samples[94]
-            );
-        }
+        samples.sort_unstable();
+        println!(
+            "rows=256 n=100 median={:?} p95={:?}",
+            samples[49], samples[94]
+        );
     }
 
     #[test]
     fn cleanup_cannot_erase_new_session_turn_or_client() {
         let line = routed_line("other", "title-v1");
-        let (_, stale) = reject_stale_codex_bindings(&line, Some(&routed_processes()));
+        let mut stale = Vec::new();
+        assert!(!keep_binding(
+            &split_tmux_fields(&line, '|'),
+            Some(&routed_processes()),
+            &mut stale
+        ));
         let fields = split_tmux_fields(&line, '|')[6..].to_vec();
         assert!(cleanup_context_unchanged(&stale[0], &fields));
         for index in [

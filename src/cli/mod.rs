@@ -15,7 +15,7 @@ use std::io::Read;
 
 use crate::tmux;
 
-/// Run a CLI subcommand. Returns Some(exit_code) if a subcommand was matched,
+/// Run a CLI subcommand. Returns Some(exit_code) for any command,
 /// None if no subcommand was given (caller should launch TUI).
 pub fn run(args: &[String]) -> Option<i32> {
     let cmd = args.first().map(|s| s.as_str())?;
@@ -29,11 +29,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "fit-width" => toggle::cmd_fit_width(rest),
         "maintain" => toggle::cmd_maintain(rest),
         "close" => toggle::cmd_close(rest),
-        "toggle-all" => toggle::cmd_toggle_all(rest),
         "restart-sidebars" => toggle::cmd_restart_sidebars(rest),
-        // Servers that have not re-sourced the config may still invoke this
-        // retired hook. Singleton mode deliberately treats it as a no-op.
-        "auto-close" => 0,
         "set-status" => cmd_set_status(rest),
         "spawn" => spawn::cmd_spawn(rest),
         "capture" => capture::cmd_capture(rest),
@@ -41,7 +37,10 @@ pub fn run(args: &[String]) -> Option<i32> {
             println!("{}", crate::VERSION);
             0
         }
-        _ => return None,
+        _ => {
+            eprintln!("Unknown command: {cmd}");
+            2
+        }
     };
     Some(code)
 }
@@ -181,18 +180,8 @@ mod tests {
     }
 
     #[test]
-    fn run_returns_none_for_unknown_command() {
-        assert_eq!(run(&["unknown-cmd".into()]), None);
-    }
-
-    #[test]
-    fn run_returns_none_for_tui_mode_no_args() {
-        assert_eq!(run(&[]), None);
-    }
-
-    #[test]
-    fn retired_auto_close_hook_is_a_noop() {
-        assert_eq!(run(&["auto-close".into(), "@1".into()]), Some(0));
+    fn unknown_command_cannot_start_the_tui() {
+        assert_eq!(run(&["unknown-cmd".into()]), Some(2));
     }
 
     // ─── json_str tests ──────────────────────────────────────────────
