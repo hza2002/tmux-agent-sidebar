@@ -6,8 +6,8 @@ use crate::tmux;
 use crate::time::now_epoch_secs;
 
 use super::super::context::{
-    AgentContext, clear_run_state, is_system_message, lifecycle_event_allowed, mark_task_reset,
-    pane_writes_allowed, set_agent_meta,
+    AgentContext, bound_session_matches, clear_run_state, is_system_message,
+    lifecycle_event_allowed, mark_task_reset, pane_writes_allowed, set_agent_meta,
 };
 use super::super::notifications::{
     NotifyLabels, NotifyPayload, notification_run_id, notify_lifecycle, set_notification_run_id,
@@ -23,17 +23,26 @@ pub(in crate::cli::hook) fn on_user_prompt_submit(
     prompt: &str,
     turn_id: Option<&str>,
 ) -> i32 {
-    if !super::super::context::session_writes_allowed(pane, ctx.session_id.as_deref()) {
+    let same_session = bound_session_matches(pane, ctx.session_id.as_deref());
+    if !same_session && !pane_writes_allowed(pane) {
         return 0;
     }
-    let same_active_turn = turn_id.is_some_and(|id| {
-        !id.is_empty()
-            && super::super::context::bound_session_matches(pane, ctx.session_id.as_deref())
-            && tmux::get_pane_option_value(pane, tmux::PANE_TURN_ID) == id
-            && tmux::get_pane_option_value(pane, tmux::PANE_COMPLETED_TURN_ID).is_empty()
-    });
-    set_agent_meta(pane, ctx);
-    begin_turn(pane, turn_id, same_active_turn);
+    let same_turn = same_session
+        && turn_id.is_some_and(|id| {
+            !id.is_empty() && tmux::get_pane_option_value(pane, tmux::PANE_TURN_ID) == id
+        });
+    let same_active_turn =
+        same_turn && tmux::get_pane_option_value(pane, tmux::PANE_COMPLETED_TURN_ID).is_empty();
+    // More input can update an active Codex prompt. It cannot answer a
+    // permission request, start a second run or replace a completed reply.
+    if same_turn && ctx.agent == tmux::CODEX_AGENT {
+        if !same_active_turn {
+            return 0;
+        }
+    } else {
+        set_agent_meta(pane, ctx);
+        begin_turn(pane, turn_id, same_active_turn);
+    }
     if !prompt.is_empty() && !is_system_message(prompt) {
         let p = sanitize_tmux_value(prompt);
         tmux::set_pane_option(pane, tmux::PANE_PROMPT, &p);

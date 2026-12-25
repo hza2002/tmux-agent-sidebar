@@ -1,4 +1,5 @@
 use crate::event::{AgentEvent, resolve_adapter};
+use crate::tmux;
 
 use super::{read_stdin_json, tmux_pane};
 
@@ -7,6 +8,8 @@ mod activity;
 mod agy;
 #[cfg(test)]
 mod background_tests;
+#[cfg(test)]
+mod codex_tests;
 mod context;
 mod dsh;
 mod handlers;
@@ -72,6 +75,27 @@ fn handle_event(pane: &str, agent_name: &str, event: AgentEvent) -> i32 {
         return 0;
     }
     match event {
+        // A partial Codex hook cannot prove ownership of an identified run.
+        // Stop and PermissionRequest already check the turn in their handlers.
+        AgentEvent::Stop {
+            session_id: None, ..
+        }
+        | AgentEvent::PermissionRequest {
+            session_id: None, ..
+        }
+        | AgentEvent::ActivityLog {
+            session_id: None, ..
+        } if agent_name == tmux::CODEX_AGENT
+            && !tmux::get_pane_option_value(pane, tmux::PANE_SESSION_ID).is_empty() =>
+        {
+            0
+        }
+        AgentEvent::ActivityLog { turn_id: None, .. }
+            if agent_name == tmux::CODEX_AGENT
+                && !tmux::get_pane_option_value(pane, tmux::PANE_TURN_ID).is_empty() =>
+        {
+            0
+        }
         AgentEvent::SessionTitle { session_id, title } => {
             handlers::on_session_title(pane, &session_id, &title)
         }

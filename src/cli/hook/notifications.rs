@@ -82,11 +82,13 @@ pub(super) fn notification_settings() -> desktop_notification::DesktopNotificati
 }
 
 pub(super) fn set_notification_run_id(pane: &str) {
-    tmux::set_pane_option(
-        pane,
-        tmux::PANE_NOTIFICATION_RUN_ID,
-        &now_epoch_millis().to_string(),
-    );
+    // Hook writes are serialized per pane. Keep successive runs distinct
+    // even within one millisecond or after a clock adjustment.
+    let now = now_epoch_millis();
+    let run = notification_run_id(pane)
+        .and_then(|previous| previous.checked_add(1))
+        .map_or(now, |next| next.max(now));
+    tmux::set_pane_option(pane, tmux::PANE_NOTIFICATION_RUN_ID, &run.to_string());
 }
 
 pub(super) fn notification_run_id(pane: &str) -> Option<u64> {
