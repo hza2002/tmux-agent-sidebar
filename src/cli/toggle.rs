@@ -892,68 +892,39 @@ fn close_sidebar_pane(
     sidebar: &SidebarPane,
     caller_pane: Option<&str>,
 ) -> Result<(), String> {
-    let saved_zoom = show_window_option(client, &sidebar.window_id, tmux::SIDEBAR_SAVED_ZOOM);
-    let return_pane = show_pane_option(client, &sidebar.pane_id, tmux::SIDEBAR_RETURN_PANE);
-    let source_active = client.display(&sidebar.window_id, "#{pane_id}");
-    let caller_in_source = caller_pane.filter(|pane| {
-        **pane != sidebar.pane_id && client.display(pane, "#{window_id}") == sidebar.window_id
-    });
-    let mut target_pane = caller_in_source
-        .or_else(|| {
-            (!source_active.is_empty() && source_active != sidebar.pane_id)
-                .then_some(source_active.as_str())
-        })
-        .unwrap_or(&return_pane)
-        .to_string();
-
-    let pane_count = client
-        .display(&sidebar.window_id, "#{window_panes}")
-        .parse::<usize>()
-        .map_err(|_| "failed to query sidebar pane count".to_string())?;
-    if pane_count == 1 {
-        let cwd = client.display(&sidebar.pane_id, "#{pane_current_path}");
-        target_pane = client
-            .run(&[
-                "split-window",
-                "-d",
-                "-t",
-                &sidebar.pane_id,
-                "-c",
-                if cwd.is_empty() { "~" } else { &cwd },
-                "-P",
-                "-F",
-                "#{pane_id}",
-            ])
-            .map(|pane| pane.trim().to_string())
-            .filter(|pane| !pane.is_empty())
-            .ok_or_else(|| "failed to create replacement pane".to_string())?;
-    }
-
-    let kill_succeeded = client.run(&["kill-pane", "-t", &sidebar.pane_id]).is_some();
-    if !kill_succeeded && pane_exists(client, &sidebar.pane_id) {
-        return Err("failed to close sidebar pane".to_string());
-    }
-    clear_saved_state(client, &sidebar.window_id);
-    restore_pane_and_zoom(client, &sidebar.window_id, &target_pane, saved_zoom == "1");
+    let (preferred, zoom) = remove_sidebar_pane(client, sidebar, caller_pane)?;
+    restore_pane_and_zoom(client, &sidebar.window_id, &preferred, zoom);
     Ok(())
 }
 
 fn discard_sidebar_pane(client: &impl TmuxClient, sidebar: &SidebarPane) -> Result<(), String> {
-    let saved_zoom = show_window_option(client, &sidebar.window_id, tmux::SIDEBAR_SAVED_ZOOM);
+    let (preferred, zoom) = remove_sidebar_pane(client, sidebar, None)
+        .map_err(|error| format!("duplicate sidebar {}: {error}", sidebar.pane_id))?;
+    if zoom && let Some(pane) = topology::return_pane(client, &sidebar.window_id, &preferred) {
+        restore_zoom(client, &sidebar.window_id, &pane);
+    }
+    Ok(())
+}
+
+fn remove_sidebar_pane(
+    client: &impl TmuxClient,
+    sidebar: &SidebarPane,
+    caller_pane: Option<&str>,
+) -> Result<(String, bool), &'static str> {
+    let zoom = show_window_option(client, &sidebar.window_id, tmux::SIDEBAR_SAVED_ZOOM) == "1";
     let return_pane = show_pane_option(client, &sidebar.pane_id, tmux::SIDEBAR_RETURN_PANE);
     let source_active = client.display(&sidebar.window_id, "#{pane_id}");
-    let mut target_pane = if !source_active.is_empty() && source_active != sidebar.pane_id {
-        source_active
-    } else {
-        return_pane
-    };
+    let caller_in_source = caller_pane.filter(|&pane| {
+        pane != sidebar.pane_id && client.display(pane, "#{window_id}") == sidebar.window_id
+    });
+
     let pane_count = client
         .display(&sidebar.window_id, "#{window_panes}")
         .parse::<usize>()
-        .map_err(|_| "failed to query duplicate sidebar pane count".to_string())?;
-    if pane_count == 1 {
+        .map_err(|_| "failed to query sidebar pane count")?;
+    let preferred = if pane_count == 1 {
         let cwd = client.display(&sidebar.pane_id, "#{pane_current_path}");
-        target_pane = client
+        client
             .run(&[
                 "split-window",
                 "-d",
@@ -967,19 +938,21 @@ fn discard_sidebar_pane(client: &impl TmuxClient, sidebar: &SidebarPane) -> Resu
             ])
             .map(|pane| pane.trim().to_string())
             .filter(|pane| !pane.is_empty())
-            .ok_or_else(|| "failed to create duplicate replacement pane".to_string())?;
-    }
+            .ok_or("failed to create replacement pane")?
+    } else if let Some(caller) = caller_in_source {
+        caller.to_owned()
+    } else if !source_active.is_empty() && source_active != sidebar.pane_id {
+        source_active
+    } else {
+        return_pane
+    };
+
     let kill_succeeded = client.run(&["kill-pane", "-t", &sidebar.pane_id]).is_some();
     if !kill_succeeded && pane_exists(client, &sidebar.pane_id) {
-        return Err("failed to discard duplicate sidebar pane".to_string());
+        return Err("failed to close sidebar pane");
     }
     clear_saved_state(client, &sidebar.window_id);
-    if saved_zoom == "1"
-        && let Some(pane) = topology::return_pane(client, &sidebar.window_id, &target_pane)
-    {
-        restore_zoom(client, &sidebar.window_id, &pane);
-    }
-    Ok(())
+    Ok((preferred, zoom))
 }
 
 fn clear_saved_state(client: &impl TmuxClient, window_id: &str) {
