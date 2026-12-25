@@ -1,30 +1,47 @@
-//! Run the production refresh against scripted tmux and ps output. The child
+//! Run the production refresh against scripted tmux, ps and lsof. The child
 //! has private data roots and PATH, without process-wide environment mutation.
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tmux_agent_sidebar::state::{AppState, RefreshMode};
+
+const MODES: [RefreshMode; 4] = [
+    RefreshMode::Legacy,
+    RefreshMode::Snapshot,
+    RefreshMode::Focus,
+    RefreshMode::Parallel,
+];
+
+fn script(path: &Path, body: &str) {
+    let count = r#"if [ -f calls ]; then echo "${0##*/}" >> calls; fi"#;
+    fs::write(path, format!("#!/bin/sh\n{count}\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
 
 fn isolated(test: &str, run: impl FnOnce()) {
     if std::env::var("REFRESH_FIXTURE").as_deref() == Ok(test) {
         // A matching variable inherited from the outside must never cause
         // fixture writes or tmux probes in the caller's working directory.
         let cwd = std::env::current_dir().unwrap();
-        for key in ["HOME", "TMUX_TMPDIR", "TMUX_AGENT_ACTIVITY_DIR"] {
+        for key in ["HOME", "TMPDIR", "TMUX_TMPDIR", "TMUX_AGENT_ACTIVITY_DIR"] {
             assert_eq!(std::env::var_os(key).as_deref(), Some(cwd.as_os_str()));
         }
         assert!(std::env::var_os("TMUX").is_none() && std::env::var_os("TMUX_PANE").is_none());
         let path = std::env::var_os("PATH").unwrap();
         assert_eq!(std::env::split_paths(&path).next().as_ref(), Some(&cwd));
-        assert!(cwd.join("tmux").is_file());
+        for tool in ["tmux", "ps", "lsof"] {
+            assert!(cwd.join(tool).is_file());
+        }
         run();
         return;
     }
     let temp = tempfile::tempdir().unwrap();
     let root = &temp.path().canonicalize().unwrap();
-    for (tool, script) in [
+    for (tool, body) in [
         ("ps", "exit 0"),
-        ("lsof", "exit 0"),
+        ("lsof", r"printf 'p101\nn*:3000\n'"),
         (
             "tmux",
             r#"
@@ -37,9 +54,7 @@ case "$1 $2" in
 esac"#,
         ),
     ] {
-        let path = root.join(tool);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        script(&root.join(tool), body);
     }
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--include-ignored", "--exact", test, "--nocapture"])
@@ -47,6 +62,7 @@ esac"#,
         .env_clear()
         .env("REFRESH_FIXTURE", test)
         .env("HOME", root)
+        .env("TMPDIR", root)
         .env("TMUX_TMPDIR", root)
         .env("TMUX_AGENT_ACTIVITY_DIR", root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -99,12 +115,7 @@ fn row(id: usize, active: bool, window_active: bool, repo: &str) -> String {
 fn refresh_focus() {
     isolated("refresh_focus", || {
         fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
-        for mode in [
-            RefreshMode::Legacy,
-            RefreshMode::Snapshot,
-            RefreshMode::Focus,
-            RefreshMode::Parallel,
-        ] {
+        for mode in MODES {
             let mut state = state(mode);
             for (focused, active) in [(false, true), (true, true), (false, false)] {
                 fs::write(
@@ -162,89 +173,226 @@ fn refresh_focus() {
     });
 }
 
-/// Measures AppState::refresh only. Keep Git real, with no remote, network,
-/// tmux server, user data, or ten-second port sweep in the timed region.
+fn fixture_git(dir: &str, args: &[&str]) {
+    assert!(
+        Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Tick {
+    Regular,
+    PortScan,
+    // Same Git shim and input producer for control (0) and injected delay.
+    Input(u64),
+}
+
+fn percentiles(samples: &mut [Duration]) -> String {
+    samples.sort_unstable();
+    let ms = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    format!(
+        "n={} p50_ms={:.3} p95_ms={:.3}",
+        samples.len(),
+        ms(50),
+        ms(95)
+    )
+}
+
+// Queue a down action when the first Git process starts. The refresh thread
+// can apply it only after refresh returns. This excludes polling and drawing.
+fn queue_down() -> std::sync::mpsc::Receiver<(Instant, isize)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while !Path::new("git-started").exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "Git did not start"
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        tx.send((Instant::now(), 1)).unwrap();
+    });
+    rx
+}
+
+fn inventory(panes: usize, repos: usize, paths: usize) {
+    let mut rows = vec![row(0, false, true, "")];
+    let mut processes = String::new();
+    for id in 1..=panes {
+        let index = (id - 1) % paths;
+        let prefix = if index < repos { "repo" } else { "linked" };
+        let dir = fs::canonicalize(format!("{prefix}{index}")).unwrap();
+        rows.push(row(id, id == 1, true, dir.to_str().unwrap()));
+        processes.push_str(&format!(
+            "{} 1 Wed Nov 11 22:00:01 2026 claude claude\n",
+            100 + id
+        ));
+    }
+    script(Path::new("ps"), &format!("printf '%s' '{processes}'"));
+    fs::write("panes", rows.join("\n")).unwrap();
+}
+
+fn refresh_sample(state: &mut AppState, tick: Tick) -> (Duration, Option<Duration>) {
+    state.timers.port_scan_initialized = !matches!(tick, Tick::PortScan);
+    state.timers.last_port_refresh = Instant::now();
+    state.global.selected_pane_row = 0;
+    let pending = matches!(tick, Tick::Input(_)).then(queue_down);
+    let start = Instant::now();
+    let active = state.refresh();
+    let end = Instant::now();
+    let wait = pending.and_then(|rx| {
+        let (sent, delta) = rx.recv().unwrap();
+        assert!(state.move_pane_selection(delta));
+        state.global.queue_cursor_save();
+        let wait = sent.elapsed();
+        assert_eq!(state.global.selected_pane_row, 1);
+        fs::remove_file("git-started").unwrap();
+        // A descheduled producer can miss the refresh. Report the actual n.
+        (start..=end).contains(&sent).then_some(wait)
+    });
+    assert!(active && !state.focus_state.sidebar_focused);
+    (end - start, wait)
+}
+
+fn measure(panes: usize, repos: usize, paths: usize, tick: Tick) {
+    inventory(panes, repos, paths);
+    // Only the first warmup counts commands. Remove the Git wrapper for
+    // normal timings so each extra lookup costs a real Git invocation.
+    let probe = match tick {
+        Tick::Input(ms) => format!(": >git-started\nsleep 0.{ms:03} || exit 1"),
+        _ => String::new(),
+    };
+    script(
+        Path::new("git"),
+        &format!("{probe}\nPATH=${{PATH#*:}}\nexec git \"$@\""),
+    );
+    let scan = matches!(tick, Tick::PortScan);
+    let input = matches!(tick, Tick::Input(_));
+    let mut runs = MODES.map(|mode| (state(mode), Vec::new(), Vec::new(), [0; 4]));
+    let mut expected = None;
+    for round in 0..44 {
+        for (state, times, waits, counts) in &mut runs {
+            if round == 0 {
+                fs::write("calls", "").unwrap();
+            }
+            let (elapsed, wait) = refresh_sample(state, tick);
+            if round == 0 {
+                let calls = fs::read_to_string("calls").unwrap();
+                *counts = ["tmux", "ps", "lsof", "git"]
+                    .map(|tool| calls.lines().filter(|line| *line == tool).count());
+                let probes = match state.refresh_mode {
+                    RefreshMode::Legacy | RefreshMode::Snapshot => 3,
+                    _ => 1,
+                };
+                assert_eq!(*counts, [probes, 1, usize::from(scan), paths]);
+                fs::remove_file("calls").unwrap();
+            }
+            assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
+            assert_eq!(state.repo_groups.len(), repos);
+            let all = state.repo_groups.iter().flat_map(|g| &g.panes);
+            assert_eq!(all.clone().count(), panes);
+            assert!(all.clone().all(|(_, git)| git.repo_root.is_some()));
+            assert_eq!(
+                all.filter(|(_, git)| git.is_worktree).count(),
+                paths - repos
+            );
+            if scan {
+                assert_eq!(state.pane_ports("%1"), Some([3000].as_slice()));
+            }
+            assert_eq!(
+                expected.get_or_insert_with(|| state.repo_groups.clone()),
+                &state.repo_groups
+            );
+            if round >= 4 {
+                times.push(elapsed);
+                waits.extend(wait);
+            }
+        }
+        if round == 0 && !input {
+            fs::remove_file("git").unwrap();
+        }
+        runs.rotate_left(1);
+    }
+    if input {
+        fs::remove_file("git").unwrap();
+    }
+    for (state, mut times, mut waits, counts) in runs {
+        let wait = if input {
+            assert!(!waits.is_empty(), "no inputs during refresh");
+            format!(" queue_to_selection {}", percentiles(&mut waits))
+        } else {
+            String::new()
+        };
+        println!(
+            "{:?} {tick:?} panes={panes} repos={repos} paths={paths} tmux/ps/lsof/git={counts:?} refresh {}{wait}",
+            state.refresh_mode,
+            percentiles(&mut times)
+        );
+    }
+}
+
+fn benchmark_fixture() {
+    assert_eq!(RefreshMode::default(), RefreshMode::Legacy);
+    for id in 0..16 {
+        let dir = format!("repo{id}");
+        fs::create_dir(&dir).unwrap();
+        fixture_git(&dir, &["init", "-q"]);
+        fixture_git(&dir, &["commit", "--allow-empty", "-qm", "fixture"]);
+        if id > 0 {
+            fixture_git(
+                "repo0",
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    &format!("../linked{id}"),
+                ],
+            );
+        }
+    }
+    fs::write("sidebar", "0 1 28 24").unwrap();
+    fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
+}
+
 #[test]
 #[ignore = "release measurement of scripted refresh with local Git"]
 fn refresh_benchmark() {
-    use std::time::Instant;
     isolated("refresh_benchmark", || {
-        for id in 0..16 {
-            let dir = format!("repo{id}");
-            fs::create_dir(&dir).unwrap();
-            for args in [
-                &["init", "-q"][..],
-                &["commit", "--allow-empty", "-qm", "fixture"],
-            ] {
-                assert!(
-                    Command::new("git")
-                        .current_dir(&dir)
-                        .args([
-                            "-c",
-                            "user.name=Fixture",
-                            "-c",
-                            "user.email=f@example.invalid",
-                            "-c",
-                            "core.hooksPath=/dev/null"
-                        ])
-                        .args(args)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
+        benchmark_fixture();
+        for n in [5, 16] {
+            measure(n, 1, 1, Tick::Regular);
+            measure(n, 2, 2, Tick::Regular);
+            measure(n, n, n, Tick::Regular);
+            measure(n, 1, n, Tick::Regular);
+            measure(n, 1, 1, Tick::PortScan);
         }
-        fs::write("sidebar", "0 1 28 24").unwrap();
-        fs::write("window", "%0|0|/sidebar\n%1|1|/path | space\n").unwrap();
-        for count in [1, 16] {
-            let mut rows = vec![row(0, false, true, "")];
-            for id in 1..=16 {
-                let dir = fs::canonicalize(format!("repo{}", id % count)).unwrap();
-                rows.push(row(id, id == 1, true, dir.to_str().unwrap()));
-            }
-            fs::write("panes", rows.join("\n")).unwrap();
-            let mut runs = [
-                RefreshMode::Legacy,
-                RefreshMode::Snapshot,
-                RefreshMode::Focus,
-                RefreshMode::Parallel,
-            ]
-            .map(|mode| (state(mode), Vec::new()));
-            let mut expected = None;
-            for round in 0..44 {
-                runs.rotate_left(1);
-                for (state, times) in &mut runs {
-                    state.timers.port_scan_initialized = true;
-                    state.timers.last_port_refresh = Instant::now();
-                    let start = Instant::now();
-                    let active = state.refresh();
-                    let elapsed = start.elapsed();
-                    assert!(active);
-                    assert_eq!(state.focus_state.focused_pane_id.as_deref(), Some("%1"));
-                    assert_eq!(state.repo_groups.len(), count);
-                    assert_eq!(
-                        state
-                            .repo_groups
-                            .iter()
-                            .map(|g| g.panes.len())
-                            .sum::<usize>(),
-                        16
-                    );
-                    assert_eq!(
-                        expected.get_or_insert_with(|| state.repo_groups.clone()),
-                        &state.repo_groups
-                    );
-                    if round >= 4 {
-                        times.push(elapsed);
-                    }
-                }
-            }
-            for (state, mut times) in runs {
-                times.sort_unstable();
-                println!(
-                    "{:?} paths={count} panes=16 n=40 median={:?} p95={:?}",
-                    state.refresh_mode, times[19], times[37]
-                );
+    });
+}
+
+#[test]
+#[ignore = "release measurement of synthetic input during Git lookups"]
+fn refresh_input_benchmark() {
+    isolated("refresh_input_benchmark", || {
+        benchmark_fixture();
+        for n in [5, 16] {
+            for paths in [1, n] {
+                measure(n, paths, paths, Tick::Input(0));
+                measure(n, paths, paths, Tick::Input(20));
             }
         }
     });
