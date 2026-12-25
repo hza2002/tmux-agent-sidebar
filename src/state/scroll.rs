@@ -8,8 +8,7 @@ pub struct ScrollState {
 impl ScrollState {
     pub fn scroll(&mut self, delta: isize) {
         let max = self.total_lines.saturating_sub(self.visible_height);
-        let next = self.offset as isize + delta;
-        self.offset = next.max(0).min(max as isize) as usize;
+        self.offset = self.offset.saturating_add_signed(delta).min(max);
     }
 }
 
@@ -79,6 +78,23 @@ mod tests {
         };
         state.scroll(5);
         assert_eq!(state.offset, 0);
+    }
+
+    #[test]
+    fn scroll_clamps_each_step_even_at_integer_limits() {
+        let mut state = ScrollState {
+            offset: 6,
+            total_lines: 20,
+            visible_height: 5,
+        };
+        for (delta, expected) in [(isize::MAX, 15), (-3, 12), (isize::MIN, 0), (3, 3)] {
+            state.scroll(delta);
+            assert_eq!(state.offset, expected);
+        }
+        state.total_lines = usize::MAX;
+        state.offset = usize::MAX - 6;
+        state.scroll(3);
+        assert_eq!(state.offset, usize::MAX - 5);
     }
 
     #[test]

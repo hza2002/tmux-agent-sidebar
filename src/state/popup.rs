@@ -160,22 +160,28 @@ impl AppState {
         }
     }
 
-    pub(crate) fn repo_popup_choices(&self) -> Vec<(Option<String>, String)> {
-        let choices = self.repo_choices();
+    fn matching_repos(&self) -> impl Iterator<Item = &crate::group::RepoGroup> {
         let query = self.repo_popup_query().to_lowercase();
-        if query.is_empty() {
-            return choices;
-        }
+        self.repo_groups.iter().filter(move |group| {
+            group.name.to_lowercase().contains(&query) || group.id().to_lowercase().contains(&query)
+        })
+    }
 
-        choices
-            .into_iter()
-            .skip(1) // The synthetic "All" entry is only useful without a query.
-            .filter(|(id, name)| {
-                name.to_lowercase().contains(&query)
-                    || id
-                        .as_deref()
-                        .is_some_and(|id| id.to_lowercase().contains(&query))
-            })
+    pub(crate) fn repo_popup_has_result(&self, index: usize) -> bool {
+        if self.repo_popup_query().is_empty() {
+            // Only the unfiltered list has an extra "All" entry at index 0.
+            index <= self.repo_groups.len()
+        } else {
+            self.matching_repos().nth(index).is_some()
+        }
+    }
+
+    pub(crate) fn repo_popup_choices(&self) -> Vec<(Option<String>, String)> {
+        if self.repo_popup_query().is_empty() {
+            return self.repo_choices();
+        }
+        self.matching_repos()
+            .map(|group| (Some(group.id().to_string()), group.name.clone()))
             .collect()
     }
 

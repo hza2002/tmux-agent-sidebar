@@ -69,12 +69,18 @@ pub fn run(
             }
         };
         if event::poll(timeout)? {
+            // Start with the height used for the current hit targets. A resize
+            // in this batch changes the panel boundary for subsequent events.
+            let mut input_height = terminal.get_frame().area().height;
             loop {
                 let ev = event::read()?;
                 if render::requires_full_redraw(&ev) {
+                    if let event::Event::Resize(_, height) = ev {
+                        input_height = height;
+                    }
                     needs_full_redraw = true;
                     needs_redraw = true;
-                } else if input::handle_event(ev, &mut state, terminal) {
+                } else if input::handle_event(ev, &mut state, input_height) {
                     needs_redraw = true;
                 }
                 if !event::poll(Duration::ZERO)? {

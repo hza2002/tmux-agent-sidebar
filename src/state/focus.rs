@@ -41,6 +41,22 @@ impl Default for FocusState {
     }
 }
 
+/// Selectable rows are ordered and can span several lines. Search for the
+/// first occurrence, looking back over nonselectable headers at each probe.
+fn first_line_for_row(lines: &[Option<usize>], row: usize) -> Option<usize> {
+    let (mut start, mut end) = (0, lines.len());
+    while start < end {
+        let mid = start.midpoint(end);
+        let previous = lines[start..=mid].iter().rev().find_map(|line| *line);
+        if previous.is_some_and(|index| index >= row) {
+            end = mid;
+        } else {
+            start = mid + 1;
+        }
+    }
+    (lines.get(start) == Some(&Some(row))).then_some(start)
+}
+
 impl AppState {
     pub fn pane_by_id(&self, pane_id: &str) -> Option<&tmux::PaneInfo> {
         for group in &self.repo_groups {
@@ -104,7 +120,7 @@ impl AppState {
     pub fn move_pane_half_page(&mut self, down: bool) {
         let selected = self.global.selected_pane_row;
         let lines = &self.layout.line_to_row;
-        let first = lines.iter().position(|row| *row == Some(selected));
+        let first = first_line_for_row(lines, selected);
         let half = (self.scrolls.panes.visible_height / 2).max(1);
         let fallback = if down {
             selected.saturating_add(1)
@@ -112,7 +128,7 @@ impl AppState {
             selected.saturating_sub(1)
         };
         let target = first
-            .and_then(|first| {
+            .map(|first| {
                 let line = if down {
                     first
                         .saturating_add(half)
@@ -121,9 +137,16 @@ impl AppState {
                     first.saturating_sub(half)
                 };
                 if down {
-                    lines[line..].iter().find_map(|row| *row)
+                    lines[line..]
+                        .iter()
+                        .find_map(|row| *row)
+                        .unwrap_or(usize::MAX)
                 } else {
-                    lines[..=line].iter().rev().find_map(|row| *row)
+                    lines[..=line]
+                        .iter()
+                        .rev()
+                        .find_map(|row| *row)
+                        .unwrap_or(0)
                 }
             })
             .filter(|row| *row != selected)
@@ -148,6 +171,24 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_line_matches_linear_search_across_headers_and_multiline_rows() {
+        let mut lines = Vec::new();
+        for row in 0..64 {
+            lines.extend(std::iter::repeat_n(None, row % 3));
+            lines.extend(std::iter::repeat_n(Some(row), row % 4 + 1));
+        }
+        for end in 0..=lines.len() {
+            let slice = &lines[..end];
+            for row in 0..=64 {
+                assert_eq!(
+                    first_line_for_row(slice, row),
+                    slice.iter().position(|&line| line == Some(row))
+                );
+            }
+        }
+    }
 
     #[test]
     fn focus_default_is_panes() {

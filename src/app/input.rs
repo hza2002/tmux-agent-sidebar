@@ -1,35 +1,24 @@
-use std::io;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::state::{AppState, BottomTab, Focus};
 use crate::worktree::RemoveMode;
 
 /// Dispatch a single crossterm [`Event`] into the [`AppState`], returning
 /// `true` when a redraw should be scheduled.
-///
-/// The terminal handle is only borrowed to query its size for mouse
-/// coordinate conversion; it is never written to from here.
-pub(super) fn handle_event(
-    ev: Event,
-    state: &mut AppState,
-    terminal: &Terminal<CrosstermBackend<io::Stdout>>,
-) -> bool {
+pub(super) fn handle_event(ev: Event, state: &mut AppState, term_height: u16) -> bool {
     if matches!(ev, Event::Mouse(_) | Event::FocusLost) {
         state.focus_state.pending_g = None;
     }
     match ev {
         Event::Key(key) => handle_key_event(key, state),
         Event::Mouse(mouse) => {
-            let term_height = terminal.size().map(|s| s.height).unwrap_or(0);
-            let bottom_h = state.bottom_panel_height;
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let bottom_start = term_height.saturating_sub(bottom_h);
+                    let bottom_start = term_height.saturating_sub(state.bottom_panel_height);
                     // The tab band sits inside the agents panel, so it is
                     // tested before the agents-panel hit targets.
                     if !state.handle_band_click(mouse.row, mouse.column) {
@@ -39,25 +28,33 @@ pub(super) fn handle_event(
                             state.handle_bottom_tab_click(mouse.column);
                         }
                     }
+                    true
                 }
-                MouseEventKind::ScrollDown => {
-                    state.handle_mouse_scroll(mouse.row, term_height, bottom_h, 3);
-                }
-                MouseEventKind::ScrollUp => {
-                    state.handle_mouse_scroll(mouse.row, term_height, bottom_h, -3);
-                }
-                _ => {}
+                MouseEventKind::ScrollDown => handle_wheel(state, mouse.row, term_height, 3),
+                MouseEventKind::ScrollUp => handle_wheel(state, mouse.row, term_height, -3),
+                _ => false,
             }
-            true
         }
         _ => false,
     }
 }
 
-/// Dispatch a single [`KeyEvent`]. Split out from [`handle_event`] so that
-/// unit tests can drive the keyboard path without constructing a real
-/// terminal handle (the [`Terminal`] argument is only needed for mouse
-/// coordinate conversion).
+fn handle_wheel(state: &mut AppState, row: u16, term_height: u16, delta: isize) -> bool {
+    // The wheel can switch band blocks even at a scroll limit.
+    let position = |s: &AppState| {
+        (
+            s.bottom_tab,
+            s.scrolls.panes.offset,
+            s.scrolls.git.offset,
+            s.activity.selected,
+        )
+    };
+    let before = position(state);
+    state.handle_mouse_scroll(row, term_height, state.bottom_panel_height, delta);
+    position(state) != before
+}
+
+/// Dispatch a single [`KeyEvent`].
 pub(super) fn handle_key_event(key: KeyEvent, state: &mut AppState) -> bool {
     if key.kind == KeyEventKind::Release {
         return false;
@@ -302,10 +299,9 @@ fn pane_nav_up(state: &mut AppState) {
 }
 
 fn repo_popup_nav_down(state: &mut AppState) {
-    let count = state.repo_popup_names().len();
-    let current = state.repo_popup_selected();
-    if current + 1 < count {
-        state.set_repo_popup_selected(current + 1);
+    let next = state.repo_popup_selected().saturating_add(1);
+    if state.repo_popup_has_result(next) {
+        state.set_repo_popup_selected(next);
     }
 }
 
@@ -320,7 +316,9 @@ fn repo_popup_nav_up(state: &mut AppState) {
 mod tests {
     use super::*;
     use crate::group::RepoGroup;
-    use crate::state::RowTarget;
+    use crate::state::{RowTarget, ScrollState};
+    use crossterm::event::MouseEvent;
+    use ratatui::layout::Rect;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -328,6 +326,15 @@ mod tests {
 
     fn ctrl_key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn mouse(kind: MouseEventKind, row: u16, column: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            row,
+            column,
+            modifiers: KeyModifiers::NONE,
+        })
     }
 
     /// Build an AppState with three navigable pane rows and Panes focus,
@@ -404,6 +411,87 @@ mod tests {
     }
 
     #[test]
+    fn ignored_mouse_events_cancel_g_without_requesting_a_frame() {
+        let mut state = state_with_three_panes();
+        state.global.selected_pane_row = 2;
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::Down(MouseButton::Right),
+        ] {
+            handle_key_event(key(KeyCode::Char('g')), &mut state);
+            assert!(!handle_event(mouse(kind, 1, 1), &mut state, 20));
+            assert!(state.focus_state.pending_g.is_none());
+            assert_eq!(state.global.selected_pane_row, 2);
+        }
+    }
+
+    #[test]
+    fn wheel_burst_clamps_each_step_and_click_uses_the_offset_at_that_event() {
+        use MouseEventKind::{Down, ScrollDown, ScrollUp};
+        let mut state = state_with_three_panes();
+        state.bottom_panel_height = 0;
+        state.layout.line_to_row = vec![None, Some(0), Some(0), None, Some(1), Some(1), Some(2)];
+        state.scrolls.panes = ScrollState {
+            offset: 0,
+            total_lines: 7,
+            visible_height: 3,
+        };
+        for (kind, offset, selected, redraw) in [
+            (ScrollDown, 3, 0, true),
+            (ScrollDown, 4, 0, true),
+            (ScrollDown, 4, 0, false),
+            (Down(MouseButton::Left), 4, 1, true),
+            (ScrollUp, 1, 1, true),
+            (Down(MouseButton::Left), 1, 0, true),
+            (ScrollUp, 0, 0, true),
+            (ScrollUp, 0, 0, false),
+        ] {
+            assert_eq!(handle_event(mouse(kind, 1, 1), &mut state, 4), redraw);
+            assert_eq!(state.scrolls.panes.offset, offset);
+            assert_eq!(state.global.selected_pane_row, selected);
+            assert_eq!(state.focus_state.focus, Focus::Panes);
+        }
+        assert!(state.global.cursor_save_pending());
+    }
+
+    #[test]
+    fn wheel_switches_band_at_limit_but_only_a_click_moves_keyboard_focus() {
+        let mut state = state_with_three_panes();
+        state.bottom_panel_height = 0;
+        state.layout.band_blocks = vec![(Rect::new(0, 6, 20, 4), BottomTab::GitStatus)];
+        let up = mouse(MouseEventKind::ScrollUp, 6, 2);
+        assert!(handle_event(up.clone(), &mut state, 10));
+        assert_eq!(state.bottom_tab, BottomTab::GitStatus);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+        assert!(!handle_event(up, &mut state, 10));
+
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), 6, 2);
+        assert!(handle_event(click, &mut state, 10));
+        assert_eq!(state.focus_state.focus, Focus::ActivityLog);
+        handle_key_event(key(KeyCode::Up), &mut state);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn mouse_uses_the_current_bottom_boundary_for_clicks_and_scrolls() {
+        let mut state = state_with_three_panes();
+        state.bottom_panel_height = 4;
+        state.scrolls.git.total_lines = 10;
+        state.scrolls.panes.total_lines = 10;
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), 8, 13);
+        handle_event(click, &mut state, 12);
+        assert_eq!(state.bottom_tab, BottomTab::GitStatus);
+        let down = mouse(MouseEventKind::ScrollDown, 8, 13);
+        handle_event(down.clone(), &mut state, 12);
+        handle_event(down, &mut state, 13);
+        assert_eq!(state.scrolls.git.offset, 3);
+        assert_eq!(state.scrolls.panes.offset, 3);
+        assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
     fn vim_boundaries_and_prefix_cancellation() {
         let mut state = state_with_three_panes();
         handle_key_event(
@@ -458,6 +546,26 @@ mod tests {
         handle_key_event(ctrl_key('u'), &mut state);
         assert_eq!(state.global.selected_pane_row, 0);
         assert_eq!(state.focus_state.focus, Focus::Panes);
+    }
+
+    #[test]
+    fn repeated_half_pages_clamp_past_headers_and_release_does_not_move() {
+        let mut state = state_with_three_panes();
+        state.scrolls.panes.visible_height = 12;
+        state.layout.line_to_row = vec![None, Some(0), Some(0), None, Some(1), Some(2)];
+        for _ in 0..64 {
+            for (direction, row) in [('d', 2), ('d', 2), ('u', 0), ('u', 0)] {
+                let mut event = ctrl_key(direction);
+                event.kind = KeyEventKind::Release;
+                let before = state.global.selected_pane_row;
+                assert!(!handle_event(Event::Key(event), &mut state, 12));
+                assert_eq!(state.global.selected_pane_row, before);
+                event.kind = KeyEventKind::Repeat;
+                assert!(handle_event(Event::Key(event), &mut state, 12));
+                assert_eq!(state.global.selected_pane_row, row);
+                assert_eq!(state.focus_state.focus, Focus::Panes);
+            }
+        }
     }
 
     #[test]
@@ -634,6 +742,42 @@ mod tests {
         // Below 0 the popup nav helper is a no-op.
         handle_key_event(ctrl_key('p'), &mut state);
         assert_eq!(state.repo_popup_selected(), 0);
+    }
+
+    #[test]
+    fn popup_navigation_tracks_filtered_results_as_the_query_changes() {
+        let mut state = state_with_repo_popup_open();
+        // Match one group by label and the other by stable repository ID.
+        state.repo_groups[1].name = "other".into();
+        state.repo_groups[1].panes.push((
+            crate::tmux::test_pane("%2"),
+            crate::group::PaneGitInfo {
+                repo_root: Some("/REPO/b".into()),
+                ..Default::default()
+            },
+        ));
+        for c in "Repo".chars() {
+            handle_key_event(key(KeyCode::Char(c)), &mut state);
+        }
+        for (event, selected) in [
+            (ctrl_key('n'), 1),
+            (key(KeyCode::Down), 1),
+            (key(KeyCode::Char('-')), 0),
+            (ctrl_key('n'), 0),
+            (key(KeyCode::Char('x')), 0),
+            (key(KeyCode::Down), 0),
+            (key(KeyCode::Backspace), 0),
+            (key(KeyCode::Backspace), 0),
+            (key(KeyCode::Down), 1),
+        ] {
+            handle_key_event(event, &mut state);
+            assert_eq!(state.repo_popup_selected(), selected);
+        }
+        handle_key_event(key(KeyCode::Enter), &mut state);
+        assert_eq!(
+            state.global.repo_filter,
+            crate::state::RepoFilter::Repo("/REPO/b".into())
+        );
     }
 
     #[test]
